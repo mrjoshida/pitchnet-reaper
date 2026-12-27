@@ -680,7 +680,14 @@ def load_chords_json(path: Path | str) -> ChordGuide:
     file_path = Path(path)
     try:
         data: Any = json.loads(file_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        OverflowError,
+        RecursionError,
+    ) as exc:
         raise RppParseError(f"Failed to load chord guide JSON {file_path}: {exc}") from exc
 
     guide = ChordGuide()
@@ -696,14 +703,17 @@ def load_chords_json(path: Path | str) -> ChordGuide:
             guide.scale = data["scale"].strip()
         if "bpm" in data and data["bpm"] is not None:
             bpm_raw = data["bpm"]
-            if (
-                not isinstance(bpm_raw, (int, float))
-                or isinstance(bpm_raw, bool)
-                or not math.isfinite(float(bpm_raw))
-                or float(bpm_raw) <= 0
-            ):
+            if not isinstance(bpm_raw, (int, float)) or isinstance(bpm_raw, bool):
                 raise RppParseError(f"'bpm' field must be a positive finite number in {file_path}")
-            guide.bpm = float(bpm_raw)
+            try:
+                bpm_val = float(bpm_raw)
+            except (ValueError, OverflowError) as exc:
+                raise RppParseError(
+                    f"'bpm' field must be a positive finite number in {file_path}"
+                ) from exc
+            if not math.isfinite(bpm_val) or bpm_val <= 0:
+                raise RppParseError(f"'bpm' field must be a positive finite number in {file_path}")
+            guide.bpm = bpm_val
     else:
         raise RppParseError(f"Chord JSON root must be a list or object: {file_path}")
 
@@ -717,18 +727,20 @@ def load_chords_json(path: Path | str) -> ChordGuide:
             raise RppParseError(f"Chord entry must be an object in {file_path}")
         time_val = item.get("time_sec", item.get("start_sec", item.get("time")))
         symbol = item.get("chord", item.get("symbol", item.get("name")))
-        if (
-            not isinstance(time_val, (int, float))
-            or isinstance(time_val, bool)
-            or not math.isfinite(float(time_val))
-        ):
+        if not isinstance(time_val, (int, float)) or isinstance(time_val, bool):
+            raise RppParseError(f"Invalid chord timestamp in {file_path}: {item!r}")
+        try:
+            time_sec = float(time_val)
+        except (ValueError, OverflowError) as exc:
+            raise RppParseError(f"Invalid chord timestamp in {file_path}: {item!r}") from exc
+        if not math.isfinite(time_sec):
             raise RppParseError(f"Invalid chord timestamp in {file_path}: {item!r}")
         if not isinstance(symbol, str) or not symbol.strip():
             raise RppParseError(f"Invalid chord symbol in {file_path}: {item!r}")
         chord_obj = try_parse_chord(symbol)
         if chord_obj is None:
             raise RppParseError(f"Unrecognized chord symbol {symbol!r} in {file_path}")
-        guide.chords.append(ChordEvent(time_sec=float(time_val), chord=chord_obj))
+        guide.chords.append(ChordEvent(time_sec=time_sec, chord=chord_obj))
 
     for note_item in raw_notes:
         if not isinstance(note_item, dict):
@@ -756,7 +768,7 @@ def load_chords_json(path: Path | str) -> ChordGuide:
                 raise ValueError("channel must be an integer in 0..15")
             start_sec = float(start_val)
             dur_sec = float(dur_val)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, OverflowError) as exc:
             raise RppParseError(
                 f"Invalid guide_notes entry in {file_path}: {note_item!r}"
             ) from exc

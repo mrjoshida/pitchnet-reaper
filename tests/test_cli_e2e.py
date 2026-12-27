@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from click.testing import CliRunner
 
@@ -25,6 +26,7 @@ class MockBridgeState:
     notes: list[dict[str, Any]]
     requests: list[tuple[str, str, Any]] = field(default_factory=list)
     fail_next_status: int | None = None
+    unhydrated_stub: bool = False
 
 
 class _MockPitchNetServer:
@@ -70,6 +72,9 @@ class _MockPitchNetServer:
                     return
 
                 if self.path == "/notes/edit":
+                    if bridge_state.unhydrated_stub:
+                        self._send_json(409, {"error": "unhydrated ARA playback stub"})
+                        return
                     ops = payload.get("ops", [])
                     modified_ids: set[int] = set()
                     for op in ops:
@@ -97,6 +102,9 @@ class _MockPitchNetServer:
                         },
                     )
                 elif self.path == "/notes/quantize":
+                    if bridge_state.unhydrated_stub:
+                        self._send_json(409, {"error": "unhydrated ARA playback stub"})
+                        return
                     note_ids = payload.get("note_ids", [])
                     target_count = (
                         len(bridge_state.notes) if not note_ids else len(note_ids)
@@ -923,6 +931,7 @@ def test_cli_disambiguates_unhydrated_playback_archive_shell_stub(
             "note_count": 30,
         },
         notes=sample_notes,
+        unhydrated_stub=True,
     )
 
     instances_dir = tmp_path / "instances"
@@ -1021,12 +1030,34 @@ def test_cli_disambiguates_unhydrated_playback_archive_shell_stub(
         )
         assert tight.exit_code == 0, tight.output
 
-        # Exact full UUID reaches stub and warns on stderr in text mode
+        # Exact full UUID reaches stub and warns on stderr in text mode; write endpoints return 409
         stub_insp = runner.invoke(
             main, ["inspect", "--track", "63faa586-000a-4fc5-8f5e-bd8fffbe54d8"]
         )
         assert stub_insp.exit_code == 0
         assert "ARA playback stub" in stub_insp.stderr
+
+        stub_tight = runner.invoke(
+            main, ["tighten", "--track", "63faa586-000a-4fc5-8f5e-bd8fffbe54d8", "--json"]
+        )
+        assert stub_tight.exit_code == 1
+        assert "409" in json.loads(stub_tight.stderr)["error"]
+
+        stub_harm = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Harmony High",
+                "--dst",
+                "63faa586-000a-4fc5-8f5e-bd8fffbe54d8",
+                "--interval",
+                "3rd",
+                "--json",
+            ],
+        )
+        assert stub_harm.exit_code == 1
+        assert "409" in json.loads(stub_harm.stderr)["error"]
 
 
 def test_cli_validation_bool_null_nan_and_single_resolve(
@@ -1208,3 +1239,164 @@ def test_cli_validation_bool_null_nan_and_single_resolve(
     ls_err = runner.invoke(main, ["ls", "--json"])
     assert ls_err.exit_code == 1
     assert "bad discovery value" in json.loads(ls_err.stderr)["error"]
+
+
+def test_client_rejects_non_finite_json_3xx_size_cap_and_cli_timing_overflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Raw HTTP JSON NaN / Infinity / 302 redirect / >16 MiB response cap in PitchNetClient
+    def make_client(resp: httpx.Response) -> PitchNetClient:
+        transport = httpx.MockTransport(lambda request: resp)
+        return PitchNetClient("http://127.0.0.1:55555", transport=transport)
+
+    for bad_body in (b'{"bpm": NaN}', b'{"bpm": Infinity}', b'{"bpm": -Infinity}'):
+        with make_client(httpx.Response(200, content=bad_body)) as cli:
+            with pytest.raises(BridgeApiError, match="invalid JSON"):
+                cli.get_state()
+
+    with make_client(httpx.Response(302, headers={"Location": "http://127.0.0.1/other"})) as cli:
+        with pytest.raises(BridgeApiError, match="302"):
+            cli.get_state()
+
+    oversized = b'{"data":"' + (b"a" * (16 * 1024 * 1024 + 32)) + b'"}'
+    with make_client(httpx.Response(200, content=oversized)) as cli:
+        with pytest.raises(BridgeApiError, match="exceeded"):
+            cli.get_state()
+
+    # Bool in duration_sec / src_note timings and 10**400 float overflow in CLI
+    instances_dir = tmp_path / "instances"
+    instances_dir.mkdir()
+    monkeypatch.setenv("PITCHNET_IPC_DIR", str(instances_dir))
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.probe_port_status", lambda port, timeout=0.15: "open"
+    )
+
+    runner = CliRunner()
+    _write_instance_file(
+        instances_dir,
+        uuid="11111111-0000-0000-0000-000000000001",
+        port=57001,
+        track_name="Lead Vox",
+    )
+    _write_instance_file(
+        instances_dir,
+        uuid="22222222-0000-0000-0000-000000000002",
+        port=57002,
+        track_name="Harmony High",
+    )
+
+    def raw_handler_factory(
+        lead_notes: list[dict[str, Any]],
+        harm_notes: list[dict[str, Any]],
+        lead_state_bytes: bytes | None = None,
+    ) -> httpx.MockTransport:
+        def handler(request: httpx.Request) -> httpx.Response:
+            port = request.url.port
+            if request.url.path == "/state":
+                if port == 57001 and lead_state_bytes is not None:
+                    return httpx.Response(200, content=lead_state_bytes)
+                return httpx.Response(
+                    200,
+                    json={
+                        "track_name": "Lead Vox" if port == 57001 else "Harmony High",
+                        "key": "G",
+                        "scale": "major",
+                        "bpm": 120.0,
+                        "playhead_sec": 0.0,
+                        "region_count": 1,
+                    },
+                )
+            if request.url.path == "/notes":
+                return httpx.Response(200, json=lead_notes if port == 57001 else harm_notes)
+            return httpx.Response(404)
+
+        return httpx.MockTransport(handler)
+
+    # 10**400 playhead_sec -> OverflowError -> clean JSON error
+    over_transport = raw_handler_factory(
+        [_make_note(1, 0.0, 0.5, 67)],
+        [_make_note(2, 0.0, 0.5, 67)],
+        lead_state_bytes=(
+            b'{"track_name":"Lead Vox","key":"G","scale":"major","bpm":120.0,"playhead_sec":'
+            + (b"9" * 400)
+            + b',"region_count":1}'
+        ),
+    )
+    monkeypatch.setattr(
+        "pitchnet_reaper.cli.PitchNetClient",
+        lambda base_url, timeout=10.0: PitchNetClient(
+            base_url, timeout=timeout, transport=over_transport
+        ),
+    )
+    over_res = runner.invoke(main, ["inspect", "--track", "Lead Vox", "--json"])
+    assert over_res.exit_code == 1
+    assert "Numeric overflow" in json.loads(over_res.stderr)["error"]
+
+    # Bool in src_note duration_sec during harmonize
+    bad_src = _make_note(1, 0.0, 0.5, 67)
+    bad_src["duration_sec"] = True
+    bool_transport = raw_handler_factory([bad_src], [_make_note(2, 0.0, 0.5, 67)])
+    monkeypatch.setattr(
+        "pitchnet_reaper.cli.PitchNetClient",
+        lambda base_url, timeout=10.0: PitchNetClient(
+            base_url, timeout=timeout, transport=bool_transport
+        ),
+    )
+    bool_harm = runner.invoke(
+        main,
+        [
+            "harmonize",
+            "--src",
+            "Lead Vox",
+            "--dst",
+            "Harmony High",
+            "--interval",
+            "3rd",
+            "--dry-run",
+            "--json",
+        ],
+    )
+    assert bool_harm.exit_code == 1
+    assert "src_note.duration_sec" in json.loads(bool_harm.stderr)["error"]
+
+    # harmonize text mode (non-JSON) end-to-end
+    monkeypatch.undo()
+    monkeypatch.setenv("PITCHNET_IPC_DIR", str(instances_dir))
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+    lead_b = MockBridgeState(
+        state={"track_name": "Lead Vox", "key": "G", "scale": "major", "bpm": 120.0},
+        notes=[_make_note(1, 0.0, 0.5, 67)],
+    )
+    harm_b = MockBridgeState(
+        state={"track_name": "Harmony High", "key": "G", "scale": "major", "bpm": 120.0},
+        notes=[_make_note(2, 0.0, 0.5, 67)],
+    )
+    with _MockPitchNetServer(lead_b) as ls, _MockPitchNetServer(harm_b) as hs:
+        _write_instance_file(
+            instances_dir,
+            uuid="11111111-0000-0000-0000-000000000001",
+            port=ls.port,
+            track_name="Lead Vox",
+        )
+        _write_instance_file(
+            instances_dir,
+            uuid="22222222-0000-0000-0000-000000000002",
+            port=hs.port,
+            track_name="Harmony High",
+        )
+        harm_txt = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Lead Vox",
+                "--dst",
+                "Harmony High",
+                "--interval",
+                "3rd",
+            ],
+        )
+        assert harm_txt.exit_code == 0, harm_txt.output
+        assert "[APPLIED] Harmonize Lead Vox -> Harmony High" in harm_txt.output
+        assert "Committed 1 op(s)" in harm_txt.output

@@ -65,7 +65,13 @@ def _require_int(value: Any, field: str) -> int:
 def _require_float(value: Any, field: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"Expected number for {field}, got {type(value).__name__}")
-    return float(value)
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"Numeric overflow for {field}") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite number for {field}")
+    return val
 
 
 def _warn_if_stub(inst: InstanceDescriptor, as_json: bool, role_label: str = "target") -> None:
@@ -132,8 +138,8 @@ def _guide_notes_at(
 
 
 def _note_midpoint(note: dict[str, Any]) -> float:
-    start = float(note.get("start_sec", 0.0))
-    dur = float(note.get("duration_sec", 0.0))
+    start = _require_float(note.get("start_sec", 0.0), "note.start_sec")
+    dur = _require_float(note.get("duration_sec", 0.0), "note.duration_sec")
     return start + 0.5 * dur
 
 
@@ -145,8 +151,8 @@ def _align_source_note(
 ) -> dict[str, Any] | None:
     if not src_notes:
         return None
-    dst_start = float(dst_note.get("start_sec", 0.0))
-    dst_dur = float(dst_note.get("duration_sec", 0.0))
+    dst_start = _require_float(dst_note.get("start_sec", 0.0), "dst_note.start_sec")
+    dst_dur = _require_float(dst_note.get("duration_sec", 0.0), "dst_note.duration_sec")
     dst_end = dst_start + dst_dur
     dst_mid = dst_start + 0.5 * dst_dur
 
@@ -159,8 +165,8 @@ def _align_source_note(
     nearest_note: dict[str, Any] | None = None
 
     for src in src_notes:
-        src_start = float(src.get("start_sec", 0.0))
-        src_dur = float(src.get("duration_sec", 0.0))
+        src_start = _require_float(src.get("start_sec", 0.0), "src_note.start_sec")
+        src_dur = _require_float(src.get("duration_sec", 0.0), "src_note.duration_sec")
         src_end = src_start + src_dur
         src_mid = src_start + 0.5 * src_dur
         dist = abs(src_mid - dst_mid)
@@ -345,14 +351,14 @@ def inspect_cmd(
         for note in notes:
             if not isinstance(note, dict):
                 raise BridgeError("GET /notes contained a non-object note entry")
-            mid_sec = _note_midpoint(note)
-            chord_obj = _active_chord_at(mid_sec, project, guide)
-            guide_notes = _guide_notes_at(mid_sec, project, guide)
             note_id = _require_int(note["id"], "note.id")
             start_sec = _require_float(note["start_sec"], "note.start_sec")
             duration_sec = _require_float(note["duration_sec"], "note.duration_sec")
             cents_offset = _require_float(note.get("cents_offset", 0.0), "note.cents_offset")
             midi_val = _require_int(note["midi_note"], "note.midi_note")
+            mid_sec = start_sec + 0.5 * duration_sec
+            chord_obj = _active_chord_at(mid_sec, project, guide)
+            guide_notes = _guide_notes_at(mid_sec, project, guide)
             enriched = dict(note)
             enriched["id"] = note_id
             enriched["start_sec"] = start_sec
@@ -530,15 +536,24 @@ def harmonize_cmd(
                 dst_notes = dst_client.get_notes()
 
         voiced_src = [n for n in src_notes if not n.get("is_breath_or_sibilant", False)]
+        for src_note in voiced_src:
+            if not isinstance(src_note, dict):
+                raise BridgeError("GET /notes contained a non-object source note entry")
+            _require_float(src_note["start_sec"], "src_note.start_sec")
+            _require_float(src_note["duration_sec"], "src_note.duration_sec")
         planned: list[dict[str, Any]] = []
         skipped_unaligned: list[int] = []
         grouped_ids: dict[float, list[int]] = defaultdict(list)
 
         for dst_note in dst_notes:
+            if not isinstance(dst_note, dict):
+                raise BridgeError("GET /notes contained a non-object destination note entry")
             if dst_note.get("is_breath_or_sibilant", False):
                 continue
 
             note_id = _require_int(dst_note["id"], "note.id")
+            dst_start_sec = _require_float(dst_note["start_sec"], "dst_note.start_sec")
+            dst_duration_sec = _require_float(dst_note["duration_sec"], "dst_note.duration_sec")
             if same_instance:
                 matched_src = dst_note
             else:
@@ -547,7 +562,7 @@ def harmonize_cmd(
                     skipped_unaligned.append(note_id)
                     continue
 
-            mid_sec = _note_midpoint(dst_note)
+            mid_sec = dst_start_sec + 0.5 * dst_duration_sec
             active_chord = _active_chord_at(mid_sec, project, guide)
             src_midi = _require_int(matched_src["midi_note"], "src_note.midi_note")
             dst_midi = _require_int(dst_note["midi_note"], "dst_note.midi_note")
@@ -560,6 +575,8 @@ def harmonize_cmd(
                 src_cents / 100.0 if preserve_src_cents else 0.0
             )
             delta = round(target_exact - dst_exact, 4)
+            if not math.isfinite(delta):
+                raise ValueError(f"Computed non-finite pitch delta for note {note_id}")
 
             if abs(delta) > 1e-4:
                 grouped_ids[delta].append(note_id)
@@ -568,7 +585,7 @@ def harmonize_cmd(
                 {
                     "dst_id": note_id,
                     "src_id": _require_int(matched_src["id"], "src_note.id"),
-                    "start_sec": _require_float(dst_note["start_sec"], "dst_note.start_sec"),
+                    "start_sec": dst_start_sec,
                     "src_midi": src_midi,
                     "src_note": midi_to_note_name(src_midi),
                     "src_cents": src_cents,

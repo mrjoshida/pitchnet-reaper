@@ -419,3 +419,14 @@ def test_parse_rpp_non_finite_floats_and_empty_chords_scale(tmp_path: Path) -> N
     empty_scale.write_text(json.dumps({"scale": "   ", "chords": []}), encoding="utf-8")
     with pytest.raises(RppParseError, match="non-empty string"):
         load_chords_json(empty_scale)
+
+    deep_chords = tmp_path / "deep_chords.json"
+    depth = 1500
+    deep_chords.write_text(("[" * depth) + "1" + ("]" * depth), encoding="utf-8")
+    with pytest.raises(RppParseError):
+        load_chords_json(deep_chords)
+
+    overflow_bpm = tmp_path / "overflow_bpm.json"
+    overflow_bpm.write_text('{"bpm": ' + ("9" * 400) + ', "chords": []}', encoding="utf-8")
+    with pytest.raises(RppParseError):
+        load_chords_json(overflow_bpm)

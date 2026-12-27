@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
+
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant {token!r} is not allowed")
 
 
 class BridgeError(Exception):
@@ -65,7 +72,7 @@ class PitchNetClient:
                 f"Failed to connect to PitchNet bridge at {self.base_url}{path}: {exc}"
             ) from exc
 
-        if response.status_code >= 400:
+        if not (200 <= response.status_code < 300):
             detail = response.text.strip()
             raise BridgeApiError(
                 f"PitchNet bridge {method} {path} returned HTTP {response.status_code}: {detail}",
@@ -73,13 +80,23 @@ class PitchNetClient:
                 detail=detail,
             )
 
+        raw_content = response.content
+        if len(raw_content) > MAX_RESPONSE_BYTES:
+            raise BridgeApiError(
+                f"PitchNet bridge {method} {path} response exceeded {MAX_RESPONSE_BYTES} bytes",
+                status_code=response.status_code,
+            )
+
         try:
-            return response.json()
-        except ValueError as exc:
+            return json.loads(
+                raw_content.decode("utf-8"),
+                parse_constant=_reject_non_finite_constant,
+            )
+        except (UnicodeDecodeError, ValueError, OverflowError, RecursionError) as exc:
             raise BridgeApiError(
                 f"PitchNet bridge {method} {path} returned invalid JSON: {exc}",
                 status_code=response.status_code,
-                detail=response.text,
+                detail=response.text[:512],
             ) from exc
 
     def get_state(self) -> dict[str, Any]:
