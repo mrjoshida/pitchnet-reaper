@@ -18,7 +18,6 @@ from pitchnet_reaper.discovery import (
     discover_instances,
     find_exact_uuid_instance,
     match_instances_to_rpp,
-    prune_stale_descriptors,
     resolve_instance,
 )
 from pitchnet_reaper.rpp import (
@@ -50,7 +49,7 @@ def _fail(ctx: click.Context, exc: Exception, as_json: bool) -> None:
 def _echo_json(ctx: click.Context, payload: dict[str, Any]) -> None:
     try:
         rendered = json.dumps(payload, indent=2, allow_nan=False)
-    except ValueError as exc:
+    except (ValueError, OverflowError, RecursionError) as exc:
         _fail(ctx, exc, True)
         return
     click.echo(rendered)
@@ -137,10 +136,16 @@ def _guide_notes_at(
     return notes
 
 
-def _note_midpoint(note: dict[str, Any]) -> float:
-    start = _require_float(note.get("start_sec", 0.0), "note.start_sec")
-    dur = _require_float(note.get("duration_sec", 0.0), "note.duration_sec")
-    return start + 0.5 * dur
+def _validate_note_timing(note: dict[str, Any], prefix: str) -> tuple[float, float, float, float]:
+    start = _require_float(note["start_sec"], f"{prefix}.start_sec")
+    dur = _require_float(note["duration_sec"], f"{prefix}.duration_sec")
+    if dur < 0:
+        raise ValueError(f"Negative duration for {prefix}.duration_sec: {dur}")
+    end = start + dur
+    mid = start + 0.5 * dur
+    if not (math.isfinite(end) and math.isfinite(mid)):
+        raise ValueError(f"Non-finite timing span for {prefix}")
+    return start, dur, end, mid
 
 
 def _align_source_note(
@@ -151,10 +156,7 @@ def _align_source_note(
 ) -> dict[str, Any] | None:
     if not src_notes:
         return None
-    dst_start = _require_float(dst_note.get("start_sec", 0.0), "dst_note.start_sec")
-    dst_dur = _require_float(dst_note.get("duration_sec", 0.0), "dst_note.duration_sec")
-    dst_end = dst_start + dst_dur
-    dst_mid = dst_start + 0.5 * dst_dur
+    dst_start, _, dst_end, dst_mid = _validate_note_timing(dst_note, "dst_note")
 
     best_overlap = 0.0
     best_overlap_dist = float("inf")
@@ -165,13 +167,13 @@ def _align_source_note(
     nearest_note: dict[str, Any] | None = None
 
     for src in src_notes:
-        src_start = _require_float(src.get("start_sec", 0.0), "src_note.start_sec")
-        src_dur = _require_float(src.get("duration_sec", 0.0), "src_note.duration_sec")
-        src_end = src_start + src_dur
-        src_mid = src_start + 0.5 * src_dur
+        src_start, _, src_end, src_mid = _validate_note_timing(src, "src_note")
         dist = abs(src_mid - dst_mid)
-
         overlap = min(src_end, dst_end) - max(src_start, dst_start)
+        gap = max(src_start - dst_end, dst_start - src_end, 0.0)
+        if not (math.isfinite(dist) and math.isfinite(overlap) and math.isfinite(gap)):
+            raise ValueError("Non-finite note alignment distance")
+
         if overlap > 0:
             if overlap > best_overlap + 1e-9 or (
                 abs(overlap - best_overlap) <= 1e-9 and dist < best_overlap_dist
@@ -181,7 +183,6 @@ def _align_source_note(
                 best_overlap_note = src
             continue
 
-        gap = max(src_start - dst_end, dst_start - src_end, 0.0)
         if gap <= max_gap_sec and (
             gap < best_gap - 1e-9 or (abs(gap - best_gap) <= 1e-9 and dist < best_gap_dist)
         ):
@@ -251,11 +252,16 @@ def ls_cmd(
 ) -> None:
     """List active PitchNet instances and optional REAPER track matches."""
     try:
-        pruned_paths = prune_stale_descriptors(instances_dir) if prune_stale else []
-        instances = discover_instances(instances_dir, include_stubs=include_stubs)
+        pruned_paths: list[Path] = []
+        instances = discover_instances(
+            instances_dir,
+            include_stubs=include_stubs,
+            prune_stale=prune_stale,
+            pruned_out=pruned_paths if prune_stale else None,
+        )
         project = parse_rpp(rpp_path) if rpp_path is not None else None
         matched = match_instances_to_rpp(instances, project)
-    except (DiscoveryError, RppParseError, ValueError, OSError) as exc:
+    except (DiscoveryError, RppParseError, ValueError, OverflowError, OSError) as exc:
         _fail(ctx, exc, as_json)
         return
 
@@ -276,6 +282,7 @@ def ls_cmd(
         click.echo("No live PitchNet instances found.")
         return
 
+    stub_by_uuid = {inst.uuid: inst.is_ara_stub for inst in instances}
     uuid_width = 38 if include_stubs else 10
     header = f"{'UUID':<{uuid_width}} {'TRACK':<20} {'PORT':<7} {'PID':<8} {'FMT':<6} {'ROLE':<18} {'RPP TRACK'}"
     click.echo(header)
@@ -287,13 +294,16 @@ def ls_cmd(
             else "-"
         )
         uuid_display = item["uuid"] if include_stubs else item["uuid"][:8]
+        role_display = item.get("role", "primary")
+        if stub_by_uuid.get(item["uuid"]) and str(role_display).lower() != "ara_playback_stub":
+            role_display = f"{role_display} (stub)"
         click.echo(
             f"{uuid_display:<{uuid_width}} "
             f"{item['track_name']:<20} "
             f"{item['port']:<7} "
             f"{item['pid']:<8} "
             f"{item['format']:<6} "
-            f"{item.get('role', 'primary'):<18} "
+            f"{role_display:<18} "
             f"{rpp_info}"
         )
 
@@ -352,11 +362,9 @@ def inspect_cmd(
             if not isinstance(note, dict):
                 raise BridgeError("GET /notes contained a non-object note entry")
             note_id = _require_int(note["id"], "note.id")
-            start_sec = _require_float(note["start_sec"], "note.start_sec")
-            duration_sec = _require_float(note["duration_sec"], "note.duration_sec")
+            start_sec, duration_sec, _, mid_sec = _validate_note_timing(note, "note")
             cents_offset = _require_float(note.get("cents_offset", 0.0), "note.cents_offset")
             midi_val = _require_int(note["midi_note"], "note.midi_note")
-            mid_sec = start_sec + 0.5 * duration_sec
             chord_obj = _active_chord_at(mid_sec, project, guide)
             guide_notes = _guide_notes_at(mid_sec, project, guide)
             enriched = dict(note)
@@ -385,6 +393,7 @@ def inspect_cmd(
         KeyError,
         TypeError,
         ValueError,
+        OverflowError,
         AttributeError,
         OSError,
     ) as exc:
@@ -528,32 +537,31 @@ def harmonize_cmd(
                 "(e.g. 'G major') or a fixed semitone interval (e.g. '+4st' or 'M3')."
             )
 
-        same_instance = src_inst.uuid == dst_inst.uuid
+        same_instance = src_inst.uuid.lower() == dst_inst.uuid.lower()
         if same_instance:
             dst_notes = src_notes
         else:
             with PitchNetClient(dst_inst.base_url) as dst_client:
                 dst_notes = dst_client.get_notes()
 
+        if not isinstance(src_notes, list) or not all(isinstance(n, dict) for n in src_notes):
+            raise BridgeError("GET /notes contained a non-object source note entry")
+        if not isinstance(dst_notes, list) or not all(isinstance(n, dict) for n in dst_notes):
+            raise BridgeError("GET /notes contained a non-object destination note entry")
+
         voiced_src = [n for n in src_notes if not n.get("is_breath_or_sibilant", False)]
         for src_note in voiced_src:
-            if not isinstance(src_note, dict):
-                raise BridgeError("GET /notes contained a non-object source note entry")
-            _require_float(src_note["start_sec"], "src_note.start_sec")
-            _require_float(src_note["duration_sec"], "src_note.duration_sec")
+            _validate_note_timing(src_note, "src_note")
         planned: list[dict[str, Any]] = []
         skipped_unaligned: list[int] = []
         grouped_ids: dict[float, list[int]] = defaultdict(list)
 
         for dst_note in dst_notes:
-            if not isinstance(dst_note, dict):
-                raise BridgeError("GET /notes contained a non-object destination note entry")
             if dst_note.get("is_breath_or_sibilant", False):
                 continue
 
             note_id = _require_int(dst_note["id"], "note.id")
-            dst_start_sec = _require_float(dst_note["start_sec"], "dst_note.start_sec")
-            dst_duration_sec = _require_float(dst_note["duration_sec"], "dst_note.duration_sec")
+            dst_start_sec, _, _, mid_sec = _validate_note_timing(dst_note, "dst_note")
             if same_instance:
                 matched_src = dst_note
             else:
@@ -562,7 +570,6 @@ def harmonize_cmd(
                     skipped_unaligned.append(note_id)
                     continue
 
-            mid_sec = dst_start_sec + 0.5 * dst_duration_sec
             active_chord = _active_chord_at(mid_sec, project, guide)
             src_midi = _require_int(matched_src["midi_note"], "src_note.midi_note")
             dst_midi = _require_int(dst_note["midi_note"], "dst_note.midi_note")
@@ -615,6 +622,7 @@ def harmonize_cmd(
         RppParseError,
         BridgeError,
         ValueError,
+        OverflowError,
         KeyError,
         TypeError,
         AttributeError,
@@ -716,15 +724,14 @@ def tighten_cmd(
         explicit_ids = _parse_note_ids_arg(note_ids_raw) if note_ids_raw is not None else None
 
         with PitchNetClient(inst.base_url) as client:
-            state = client.get_state()
-            scale_obj = (
-                parse_scale(scale_spec)
-                if scale_spec is not None
-                else parse_scale_from_state(
+            if scale_spec is not None:
+                scale_obj = parse_scale(scale_spec)
+            else:
+                state = client.get_state()
+                scale_obj = parse_scale_from_state(
                     str(state.get("key") or ""),
                     str(state.get("scale") or ""),
                 )
-            )
             if explicit_ids is not None:
                 target_ids = explicit_ids
             else:
@@ -756,6 +763,7 @@ def tighten_cmd(
         DiscoveryError,
         BridgeError,
         ValueError,
+        OverflowError,
         KeyError,
         TypeError,
         AttributeError,

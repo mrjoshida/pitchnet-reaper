@@ -687,27 +687,75 @@ def test_load_descriptor_hardening_and_to_dict_defaults(
         os.mkfifo(fifo_path)
         assert load_descriptor(fifo_path) is None
 
-    # POSIX uid check and shared dir mode check
+    # POSIX uid/mode check, custom 0o777 dir, pitchnet parent check, and safe prune guards
     if os.name == "posix":
         monkeypatch.setattr("os.geteuid", lambda: os.getuid() + 1)
         assert load_descriptor(legacy) is None
         monkeypatch.undo()
 
-        shared_dir = tmp_path / "shared_instances"
-        shared_dir.mkdir()
-        shared_dir.chmod(0o777)
+        # Group/world-writable descriptor must NOT be loaded or unlinked by prune_stale_descriptors
+        perm_dir = tmp_path / "perm_dir"
+        perm_dir.mkdir(0o700)
+        writable_desc = perm_dir / "writable.json"
+        writable_desc.write_text("{broken", encoding="utf-8")
+        writable_desc.chmod(0o666)
+        assert load_descriptor(writable_desc) is None
+        assert prune_stale_descriptors(perm_dir, probe_port=False) == []
+        assert writable_desc.exists()
+
+        # Oversized (>1 MiB) and OSError (EACCES) descriptors must NOT be unlinked by prune_stale
+        over_in_dir = perm_dir / "oversized.json"
+        over_in_dir.write_text("{" + (" " * (1_048_576 + 10)) + "}", encoding="utf-8")
+        no_read = perm_dir / "noread.json"
+        no_read.write_text("{broken", encoding="utf-8")
+        no_read.chmod(0o000)
+        assert prune_stale_descriptors(perm_dir, probe_port=False) == []
+        assert over_in_dir.exists()
+        assert no_read.exists()
+        assert writable_desc.exists()
+        writable_desc.chmod(0o600)
+        no_read.chmod(0o600)
+
+        # Foreign-owned descriptor must NOT be unlinked by prune_stale_descriptors
+        monkeypatch.setattr("os.geteuid", lambda: os.getuid() + 1)
+        assert prune_stale_descriptors(perm_dir, probe_port=False) == []
+        assert over_in_dir.exists()
+        monkeypatch.undo()
+
+        # Custom 0o777 PITCHNET_IPC_DIR rejected unconditionally
+        custom_unsafe = tmp_path / "custom_unsafe"
+        custom_unsafe.mkdir()
+        custom_unsafe.chmod(0o777)
         _write_descriptor(
-            shared_dir,
+            custom_unsafe,
             "1111.json",
             uuid="shared-1",
             pid=os.getpid(),
             port=54009,
             track_name="Shared",
         )
-        monkeypatch.setattr("pitchnet_reaper.discovery.DEFAULT_INSTANCES_DIR", shared_dir)
-        assert discover_instances(shared_dir, probe_port=False) == []
-        assert prune_stale_descriptors(shared_dir, probe_port=False) == []
-        shared_dir.chmod(0o700)
+        assert discover_instances(custom_unsafe, probe_port=False) == []
+        assert prune_stale_descriptors(custom_unsafe, probe_port=False) == []
+        custom_unsafe.chmod(0o700)
+
+        # Writable pitchnet parent dir rejected
+        pitchnet_parent = tmp_path / "pitchnet"
+        pitchnet_parent.mkdir()
+        pitchnet_instances = pitchnet_parent / "instances"
+        pitchnet_instances.mkdir(0o700)
+        _write_descriptor(
+            pitchnet_instances,
+            "1111.json",
+            uuid="parent-1",
+            pid=os.getpid(),
+            port=54010,
+            track_name="Parent",
+        )
+        pitchnet_parent.chmod(0o777)
+        assert discover_instances(pitchnet_instances, probe_port=False) == []
+        assert prune_stale_descriptors(pitchnet_instances, probe_port=False) == []
+        pitchnet_parent.chmod(0o700)
+        assert len(discover_instances(pitchnet_instances, probe_port=False)) == 1
 
 
 def test_symlinks_duplicate_uuids_and_dead_stubs_in_discovery(
@@ -1127,6 +1175,36 @@ def test_probe_candidate_activity_matrix(monkeypatch: pytest.MonkeyPatch, tmp_pa
             payload["has_editor"] = bad_ed
         assert run_probe(payload, []) == "unknown"
 
+    # Legacy malformed ara_roles (omitted ara_bound), non-bool ara_bound, and invalid/non-primary role -> unknown
+    assert (
+        run_probe(
+            {"ara_roles": ["playback", 123], "region_count": 0, "key": "C", "scale": "chromatic"},
+            [],
+        )
+        == "unknown"
+    )
+    assert (
+        run_probe(
+            {"ara_bound": "true", "region_count": 0, "key": "C", "scale": "chromatic"},
+            [],
+        )
+        == "unknown"
+    )
+    assert (
+        run_probe(
+            {"role": "editor", "region_count": 0, "key": "C", "scale": "chromatic"},
+            [],
+        )
+        == "unknown"
+    )
+    assert (
+        run_probe(
+            {"role": 123, "region_count": 0, "key": "C", "scale": "chromatic"},
+            [],
+        )
+        == "unknown"
+    )
+
     # Bool note_count must not be treated as 1 > 0
     assert run_probe({"note_count": True}, []) == "unknown"
 
@@ -1134,6 +1212,44 @@ def test_probe_candidate_activity_matrix(monkeypatch: pytest.MonkeyPatch, tmp_pa
     assert run_probe({}, status=500) == "unknown"
     assert run_probe(httpx.ReadTimeout("timed out")) == "unknown"
     assert is_playback_only_ara_stub("ara_playback_stub", False, (), False, True) is False
+    assert is_playback_only_ara_stub("ara_playback_stub", False, (), None, None) is True
+    assert is_playback_only_ara_stub("ara_playback_stub", True, ("playback",), True, False) is False
+    assert is_playback_only_ara_stub("ara_playback_stub", True, ("editor_view",), False, False) is False
+    assert is_playback_only_ara_stub("ara_playback_stub", True, None, False, False) is False
+    assert is_playback_only_ara_stub("ara_playback_stub", True, ("playback",), False, "false") is False
+
+    # resolve_instance deduplicates same-UUID candidates preferring primary over stub
+    dup_stub = InstanceDescriptor(
+        uuid="same-uuid-9999",
+        pid=os.getpid(),
+        port=56991,
+        track_name="Lead Vox",
+        format="VST3",
+        sample_rate=48000.0,
+        path=tmp_path / "a_stub.json",
+        alive=True,
+        role="ara_playback_stub",
+        ara_bound=True,
+        ara_roles=("playback",),
+        has_editor=False,
+        has_project=False,
+    )
+    dup_primary = InstanceDescriptor(
+        uuid="same-uuid-9999",
+        pid=os.getpid(),
+        port=56992,
+        track_name="Lead Vox",
+        format="VST3",
+        sample_rate=48000.0,
+        path=tmp_path / "b_primary.json",
+        alive=True,
+        role="primary",
+        ara_bound=True,
+        ara_roles=("playback", "editor_view"),
+        has_editor=True,
+        has_project=True,
+    )
+    assert resolve_instance("same-uuid-9999", instances=[dup_stub, dup_primary]).port == 56992
 
 
 def test_resolve_three_way_pool_short_circuit_and_multiple_explicit_stubs(

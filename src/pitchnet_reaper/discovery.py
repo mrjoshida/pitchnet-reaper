@@ -12,6 +12,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from pitchnet_reaper.client import parse_finite_float, reject_non_finite_constant
+
 if TYPE_CHECKING:
     from pitchnet_reaper.rpp import RppProject
 
@@ -117,25 +119,18 @@ def is_pid_alive(pid: int) -> bool:
 
 def _safe_unlink(path: Path) -> bool:
     try:
-        if path.is_symlink():
-            return False
+        lst = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        return False
+    if os.name == "posix" and lst.st_uid != os.geteuid():
+        return False
+    try:
         path.unlink(missing_ok=True)
         return True
     except OSError:
         return False
-
-
-def _is_shared_pitchnet_dir(dir_path: Path) -> bool:
-    if dir_path == DEFAULT_INSTANCES_DIR:
-        return True
-    try:
-        resolved = Path(os.path.realpath(dir_path))
-    except OSError:
-        return False
-    for prefix in (Path("/tmp/pitchnet"), Path("/private/tmp/pitchnet")):
-        if resolved == prefix or prefix in resolved.parents:
-            return True
-    return False
 
 
 def _is_safe_instances_dir(dir_path: Path) -> bool:
@@ -146,10 +141,21 @@ def _is_safe_instances_dir(dir_path: Path) -> bool:
     if not stat.S_ISDIR(lst.st_mode):
         return False
     if os.name == "posix":
-        if lst.st_uid != os.geteuid():
+        euid = os.geteuid()
+        if lst.st_uid != euid or (lst.st_mode & 0o022) != 0:
             return False
-        if _is_shared_pitchnet_dir(dir_path) and (lst.st_mode & 0o022) != 0:
-            return False
+        parent = dir_path.parent
+        if parent.name == "pitchnet":
+            try:
+                p_lst = os.lstat(parent)
+            except OSError:
+                return False
+            if (
+                not stat.S_ISDIR(p_lst.st_mode)
+                or p_lst.st_uid != euid
+                or (p_lst.st_mode & 0o022) != 0
+            ):
+                return False
     return True
 
 
@@ -208,6 +214,17 @@ def is_playback_only_ara_stub(
         return False
     role_norm = role.strip().lower() if isinstance(role, str) else ""
     if role_norm == "ara_playback_stub":
+        if has_project is not None and type(has_project) is not bool:
+            return False
+        if has_editor is True or (has_editor is not None and type(has_editor) is not bool):
+            return False
+        if ara_roles is None:
+            return False
+        roles_norm = _normalize_ara_roles(ara_roles, strict=True)
+        if roles_norm is None:
+            return False
+        if roles_norm and any(r != "playback" for r in roles_norm):
+            return False
         return True
     roles_norm = _normalize_ara_roles(ara_roles, strict=True)
     if roles_norm is None:
@@ -223,10 +240,10 @@ def is_playback_only_ara_stub(
     )
 
 
-def load_descriptor(path: Path) -> InstanceDescriptor | None:
-    """Load and validate an instance descriptor JSON file, returning None if invalid."""
+def _load_descriptor_status(path: Path) -> tuple[InstanceDescriptor | None, str]:
+    """Load and validate an instance descriptor file with status classification."""
     if path.is_symlink():
-        return None
+        return None, "skip"
     flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -234,19 +251,23 @@ def load_descriptor(path: Path) -> InstanceDescriptor | None:
     )
     try:
         fd = os.open(path, flags)
-    except OSError:
-        return None
+    except OSError as exc:
+        if exc.errno in (getattr(errno, "ELOOP", -1), getattr(errno, "EISDIR", -1)):
+            return None, "skip"
+        return None, "io_error"
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_DESCRIPTOR_BYTES:
-            return None
-        if os.name == "posix" and st.st_uid != os.geteuid():
-            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None, "skip"
+        if os.name == "posix" and (st.st_uid != os.geteuid() or (st.st_mode & 0o022) != 0):
+            return None, "unowned"
+        if st.st_size > MAX_DESCRIPTOR_BYTES:
+            return None, "skip"
         with os.fdopen(fd, "rb") as handle:
             fd = -1
             raw_bytes = handle.read(MAX_DESCRIPTOR_BYTES + 1)
     except OSError:
-        return None
+        return None, "io_error"
     finally:
         if fd >= 0:
             try:
@@ -255,16 +276,20 @@ def load_descriptor(path: Path) -> InstanceDescriptor | None:
                 pass
 
     if len(raw_bytes) > MAX_DESCRIPTOR_BYTES:
-        return None
+        return None, "skip"
 
     try:
         raw_text = raw_bytes.decode("utf-8")
-        data = json.loads(raw_text)
+        data = json.loads(
+            raw_text,
+            parse_float=parse_finite_float,
+            parse_constant=reject_non_finite_constant,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OverflowError, RecursionError):
-        return None
+        return None, "corrupt"
 
     if not isinstance(data, dict):
-        return None
+        return None, "corrupt"
 
     uuid = data.get("uuid")
     pid = data.get("pid")
@@ -274,23 +299,23 @@ def load_descriptor(path: Path) -> InstanceDescriptor | None:
     sample_rate = data.get("sample_rate")
 
     if not isinstance(uuid, str) or not uuid.strip():
-        return None
+        return None, "corrupt"
     if not _is_int(pid) or pid <= 0 or pid > _MAX_INT32_PID:
-        return None
+        return None, "corrupt"
     if not _is_int(port) or not (1 <= port <= 65535):
-        return None
+        return None, "corrupt"
     if not isinstance(track_name, str):
-        return None
+        return None, "corrupt"
     if not isinstance(fmt, str):
-        return None
+        return None, "corrupt"
     if not _is_number(sample_rate):
-        return None
+        return None, "corrupt"
     try:
         sample_rate_val = float(sample_rate)
     except (ValueError, OverflowError):
-        return None
+        return None, "corrupt"
     if not math.isfinite(sample_rate_val) or sample_rate_val <= 0:
-        return None
+        return None, "corrupt"
 
     raw_role = data.get("role")
     role = raw_role.strip() if isinstance(raw_role, str) and raw_role.strip() else "primary"
@@ -299,9 +324,13 @@ def load_descriptor(path: Path) -> InstanceDescriptor | None:
     ara_bound = raw_ara_bound if isinstance(raw_ara_bound, bool) else False
 
     raw_ara_roles = data.get("ara_roles")
-    strict_ara_roles = _normalize_ara_roles(raw_ara_roles, strict=True)
-    ara_roles_valid = strict_ara_roles is not None
-    ara_roles = _normalize_ara_roles(raw_ara_roles, strict=False) or ()
+    if raw_ara_roles is None:
+        ara_roles_valid = True
+        ara_roles: tuple[str, ...] = ()
+    else:
+        strict_ara_roles = _normalize_ara_roles(raw_ara_roles, strict=True)
+        ara_roles_valid = strict_ara_roles is not None
+        ara_roles = _normalize_ara_roles(raw_ara_roles, strict=False) or ()
 
     raw_has_editor = data.get("has_editor")
     has_editor = raw_has_editor if type(raw_has_editor) is bool else None
@@ -312,23 +341,32 @@ def load_descriptor(path: Path) -> InstanceDescriptor | None:
     raw_note_count = data.get("note_count")
     note_count = raw_note_count if _is_int(raw_note_count) and raw_note_count >= 0 else None
 
-    return InstanceDescriptor(
-        uuid=uuid.strip(),
-        pid=pid,
-        port=port,
-        track_name=track_name,
-        format=fmt,
-        sample_rate=sample_rate_val,
-        path=path,
-        alive=is_pid_alive(pid),
-        role=role,
-        ara_bound=ara_bound,
-        ara_roles=ara_roles,
-        has_editor=has_editor,
-        has_project=has_project,
-        note_count=note_count,
-        ara_roles_valid=ara_roles_valid,
+    return (
+        InstanceDescriptor(
+            uuid=uuid.strip(),
+            pid=pid,
+            port=port,
+            track_name=track_name,
+            format=fmt,
+            sample_rate=sample_rate_val,
+            path=path,
+            alive=is_pid_alive(pid),
+            role=role,
+            ara_bound=ara_bound,
+            ara_roles=ara_roles,
+            has_editor=has_editor,
+            has_project=has_project,
+            note_count=note_count,
+            ara_roles_valid=ara_roles_valid,
+        ),
+        "ok",
     )
+
+
+def load_descriptor(path: Path) -> InstanceDescriptor | None:
+    """Load and validate an instance descriptor JSON file, returning None if invalid."""
+    desc, status = _load_descriptor_status(path)
+    return desc if status == "ok" else None
 
 
 def discover_instances(
@@ -338,6 +376,7 @@ def discover_instances(
     prune_stale: bool = False,
     probe_port: bool = True,
     include_stubs: bool = False,
+    pruned_out: list[Path] | None = None,
 ) -> list[InstanceDescriptor]:
     """Discover PitchNet instance descriptors, filtering or pruning dead/unreachable instances."""
     dir_path = get_instances_dir(instances_dir)
@@ -348,10 +387,11 @@ def discover_instances(
     for json_path in sorted(dir_path.glob("*.json")):
         if json_path.is_symlink() or not json_path.is_file():
             continue
-        desc = load_descriptor(json_path)
-        if desc is None:
-            if prune_stale:
-                _safe_unlink(json_path)
+        desc, status = _load_descriptor_status(json_path)
+        if status != "ok" or desc is None:
+            if prune_stale and status == "corrupt" and _safe_unlink(json_path):
+                if pruned_out is not None:
+                    pruned_out.append(json_path)
             continue
         if not include_stubs and not prune_stale and desc.is_ara_stub:
             continue
@@ -359,12 +399,14 @@ def discover_instances(
         candidate: InstanceDescriptor | None = None
         if not desc.alive:
             if prune_stale:
-                _safe_unlink(json_path)
+                if _safe_unlink(json_path) and pruned_out is not None:
+                    pruned_out.append(json_path)
             elif include_stale and (include_stubs or not desc.is_ara_stub):
                 candidate = replace(desc, alive=False)
         elif probe_port and (port_status := probe_port_status(desc.port)) != "open":
             if prune_stale and port_status == "refused":
-                _safe_unlink(json_path)
+                if _safe_unlink(json_path) and pruned_out is not None:
+                    pruned_out.append(json_path)
             elif include_stale and (include_stubs or not desc.is_ara_stub):
                 candidate = replace(desc, alive=False)
         elif include_stubs or not desc.is_ara_stub:
@@ -398,9 +440,9 @@ def prune_stale_descriptors(
     for json_path in sorted(dir_path.glob("*.json")):
         if json_path.is_symlink() or not json_path.is_file():
             continue
-        desc = load_descriptor(json_path)
-        if desc is None:
-            if _safe_unlink(json_path):
+        desc, status = _load_descriptor_status(json_path)
+        if status != "ok" or desc is None:
+            if status == "corrupt" and _safe_unlink(json_path):
                 removed.append(json_path)
             continue
         if not desc.alive:
@@ -425,14 +467,16 @@ def _probe_candidate_activity(inst: InstanceDescriptor, timeout: float = 1.5) ->
             has_project = state.get("has_project")
             ara_bound = state.get("ara_bound")
             has_editor = state.get("has_editor")
+            has_raw_roles = "ara_roles" in state and state.get("ara_roles") is not None
             strict_ara_roles = _normalize_ara_roles(state.get("ara_roles"), strict=True)
 
             if type(has_project) is bool and has_project is True:
                 return "active"
+            stub_roles = strict_ara_roles if has_raw_roles else ()
             if is_playback_only_ara_stub(
                 role,
                 ara_bound,
-                strict_ara_roles,
+                stub_roles,
                 has_editor,
                 has_project,
             ):
@@ -450,6 +494,15 @@ def _probe_candidate_activity(inst: InstanceDescriptor, timeout: float = 1.5) ->
                 return "active"
 
             if ara_bound is False:
+                return "unknown"
+            if "ara_bound" in state and type(ara_bound) is not bool:
+                return "unknown"
+            if "ara_roles" in state and strict_ara_roles is None:
+                return "unknown"
+            if "role" in state and (
+                not isinstance(role, str)
+                or role.strip().lower() not in ("", "primary", "ara_playback_stub")
+            ):
                 return "unknown"
             if has_editor is True or ("has_editor" in state and type(has_editor) is not bool):
                 return "unknown"
@@ -522,7 +575,7 @@ def resolve_instance(
     if not needle:
         raise InstanceNotFoundError("Instance identifier cannot be empty")
 
-    candidates = (
+    raw_candidates = (
         [inst for inst in instances if inst.alive]
         if instances is not None
         else discover_instances(
@@ -531,6 +584,14 @@ def resolve_instance(
             include_stubs=include_stubs,
         )
     )
+    by_uuid: dict[str, InstanceDescriptor] = {}
+    for inst in raw_candidates:
+        key = inst.uuid.lower()
+        existing = by_uuid.get(key)
+        rank = (inst.alive, not inst.is_ara_stub)
+        if existing is None or rank > (existing.alive, not existing.is_ara_stub):
+            by_uuid[key] = inst
+    candidates = list(by_uuid.values())
     needle_lower = needle.lower()
 
     if not candidates:

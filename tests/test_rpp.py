@@ -430,3 +430,27 @@ def test_parse_rpp_non_finite_floats_and_empty_chords_scale(tmp_path: Path) -> N
     overflow_bpm.write_text('{"bpm": ' + ("9" * 400) + ', "chords": []}', encoding="utf-8")
     with pytest.raises(RppParseError):
         load_chords_json(overflow_bpm)
+
+    # Extreme finite TEMPO / POSITION / SOFFS in .rpp must not produce inf/nan MidiNotes
+    extreme_rpp = parse_rpp_text(
+        """<REAPER_PROJECT 0.1 "7.22"
+  TEMPO 1e308 4 4
+  <TRACK
+    NAME "Extreme"
+    <ITEM
+      POSITION 1e308
+      LENGTH 1e308
+      SOFFS 1e308
+      <SOURCE MIDI
+        HASDATA 1 960 QN
+        E 0 90 3C 80
+        E 960 80 3C 00
+      >
+    >
+  >
+>
+"""
+    )
+    extreme_track = extreme_rpp.find_track("Extreme")
+    assert extreme_track is not None
+    assert extreme_track.midi_notes == []

@@ -3,14 +3,25 @@
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 import httpx
 
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+MAX_ERROR_DETAIL_BYTES = 4096
 
 
-def _reject_non_finite_constant(token: str) -> Any:
+def parse_finite_float(token: str) -> float:
+    """Parse a JSON float token and reject non-finite overflow such as 1e500."""
+    val = float(token)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite JSON float {token!r} is not allowed")
+    return val
+
+
+def reject_non_finite_constant(token: str) -> Any:
+    """Reject JSON NaN, Infinity, and -Infinity constants."""
     raise ValueError(f"Non-finite JSON constant {token!r} is not allowed")
 
 
@@ -65,38 +76,74 @@ class PitchNetClient:
         self._client.close()
 
     def _request(self, method: str, path: str, json_body: Any = None) -> Any:
+        content: bytes | None = None
+        headers: dict[str, str] | None = None
+        if json_body is not None:
+            try:
+                content = json.dumps(json_body, allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+                raise BridgeApiError(
+                    f"Invalid outgoing JSON payload for {method} {path}: {exc}"
+                ) from exc
+            headers = {"Content-Type": "application/json"}
+
         try:
-            response = self._client.request(method, path, json=json_body)
-        except (httpx.RequestError, httpx.InvalidURL) as exc:
+            with self._client.stream(
+                method,
+                path,
+                content=content,
+                headers=headers,
+            ) as response:
+                status_code = response.status_code
+                if not (200 <= status_code < 300):
+                    err_chunks: list[bytes] = []
+                    err_len = 0
+                    for chunk in response.iter_bytes():
+                        if not chunk:
+                            continue
+                        remaining = MAX_ERROR_DETAIL_BYTES - err_len
+                        if remaining > 0:
+                            err_chunks.append(chunk[:remaining])
+                            err_len += min(len(chunk), remaining)
+                        if err_len >= MAX_ERROR_DETAIL_BYTES:
+                            break
+                    detail = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
+                    raise BridgeApiError(
+                        f"PitchNet bridge {method} {path} returned HTTP {status_code}: {detail}",
+                        status_code=status_code,
+                        detail=detail,
+                    )
+
+                chunks: list[bytes] = []
+                total_bytes = 0
+                for chunk in response.iter_bytes():
+                    if not chunk:
+                        continue
+                    total_bytes += len(chunk)
+                    if total_bytes > MAX_RESPONSE_BYTES:
+                        raise BridgeApiError(
+                            f"PitchNet bridge {method} {path} response exceeded {MAX_RESPONSE_BYTES} bytes",
+                            status_code=status_code,
+                        )
+                    chunks.append(chunk)
+                raw_bytes = b"".join(chunks)
+        except (httpx.RequestError, httpx.InvalidURL, httpx.StreamError) as exc:
             raise BridgeConnectionError(
                 f"Failed to connect to PitchNet bridge at {self.base_url}{path}: {exc}"
             ) from exc
 
-        if not (200 <= response.status_code < 300):
-            detail = response.text.strip()
-            raise BridgeApiError(
-                f"PitchNet bridge {method} {path} returned HTTP {response.status_code}: {detail}",
-                status_code=response.status_code,
-                detail=detail,
-            )
-
-        raw_content = response.content
-        if len(raw_content) > MAX_RESPONSE_BYTES:
-            raise BridgeApiError(
-                f"PitchNet bridge {method} {path} response exceeded {MAX_RESPONSE_BYTES} bytes",
-                status_code=response.status_code,
-            )
-
         try:
             return json.loads(
-                raw_content.decode("utf-8"),
-                parse_constant=_reject_non_finite_constant,
+                raw_bytes.decode("utf-8"),
+                parse_float=parse_finite_float,
+                parse_constant=reject_non_finite_constant,
             )
         except (UnicodeDecodeError, ValueError, OverflowError, RecursionError) as exc:
+            detail = raw_bytes[:512].decode("utf-8", errors="replace")
             raise BridgeApiError(
                 f"PitchNet bridge {method} {path} returned invalid JSON: {exc}",
-                status_code=response.status_code,
-                detail=response.text[:512],
+                status_code=status_code,
+                detail=detail,
             ) from exc
 
     def get_state(self) -> dict[str, Any]:
@@ -109,8 +156,8 @@ class PitchNetClient:
     def get_notes(self) -> list[dict[str, Any]]:
         """GET /notes: array of detected note blobs and edit offsets."""
         data = self._request("GET", "/notes")
-        if not isinstance(data, list):
-            raise BridgeApiError("Expected JSON array from GET /notes")
+        if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+            raise BridgeApiError("Expected JSON array of objects from GET /notes")
         return data
 
     def edit_notes(self, ops: list[dict[str, Any]]) -> dict[str, Any]:

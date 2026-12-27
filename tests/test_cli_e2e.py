@@ -992,10 +992,11 @@ def test_cli_disambiguates_unhydrated_playback_archive_shell_stub(
         assert "9a490e15" in ls_default_txt.output
         assert "63faa586" not in ls_default_txt.output
 
-        # --all and --include-stubs reveal 63faa586 with full UUID in text output
+        # --all and --include-stubs reveal 63faa586 with full UUID and 'primary (stub)' in text output
         ls_all_txt = runner.invoke(main, ["ls", "--all"])
         assert ls_all_txt.exit_code == 0
         assert "63faa586-000a-4fc5-8f5e-bd8fffbe54d8" in ls_all_txt.output
+        assert "primary (stub)" in ls_all_txt.output
         assert "9a490e15-1212-434e-8a6b-500550616b66" in ls_all_txt.output
 
         ls_inc_json = runner.invoke(main, ["ls", "--include-stubs", "--json"])
@@ -1244,12 +1245,18 @@ def test_cli_validation_bool_null_nan_and_single_resolve(
 def test_client_rejects_non_finite_json_3xx_size_cap_and_cli_timing_overflow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Raw HTTP JSON NaN / Infinity / 302 redirect / >16 MiB response cap in PitchNetClient
+    # Raw HTTP JSON NaN / Infinity / 1e500 / -1e500 / 302 / >16 MiB streaming cap / StreamError / GET /notes non-dict
     def make_client(resp: httpx.Response) -> PitchNetClient:
         transport = httpx.MockTransport(lambda request: resp)
         return PitchNetClient("http://127.0.0.1:55555", transport=transport)
 
-    for bad_body in (b'{"bpm": NaN}', b'{"bpm": Infinity}', b'{"bpm": -Infinity}'):
+    for bad_body in (
+        b'{"bpm": NaN}',
+        b'{"bpm": Infinity}',
+        b'{"bpm": -Infinity}',
+        b'{"bpm": 1e500}',
+        b'{"bpm": -1e500}',
+    ):
         with make_client(httpx.Response(200, content=bad_body)) as cli:
             with pytest.raises(BridgeApiError, match="invalid JSON"):
                 cli.get_state()
@@ -1258,10 +1265,33 @@ def test_client_rejects_non_finite_json_3xx_size_cap_and_cli_timing_overflow(
         with pytest.raises(BridgeApiError, match="302"):
             cli.get_state()
 
-    oversized = b'{"data":"' + (b"a" * (16 * 1024 * 1024 + 32)) + b'"}'
-    with make_client(httpx.Response(200, content=oversized)) as cli:
+    class _LargeStream(httpx.SyncByteStream):
+        def __iter__(self):
+            chunk = b"a" * (1024 * 1024)
+            for _ in range(17):
+                yield chunk
+
+    with make_client(httpx.Response(200, stream=_LargeStream())) as cli:
         with pytest.raises(BridgeApiError, match="exceeded"):
             cli.get_state()
+
+    for bad_notes in (b"[null]", b"[123]"):
+        with make_client(httpx.Response(200, content=bad_notes)) as cli:
+            with pytest.raises(BridgeApiError, match="array of objects"):
+                cli.get_notes()
+
+    class _BrokenStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'{"ok":'
+            raise httpx.ReadError("stream dropped")
+
+    with make_client(httpx.Response(200, stream=_BrokenStream())) as cli:
+        with pytest.raises(BridgeConnectionError):
+            cli.get_state()
+
+    with make_client(httpx.Response(200, json={"ok": True})) as cli:
+        with pytest.raises(BridgeApiError, match="Invalid outgoing JSON"):
+            cli.edit_notes([{"type": "move_pitch", "ids": [1], "value": float("nan")}])
 
     # Bool in duration_sec / src_note timings and 10**400 float overflow in CLI
     instances_dir = tmp_path / "instances"
@@ -1400,3 +1430,104 @@ def test_client_rejects_non_finite_json_3xx_size_cap_and_cli_timing_overflow(
         assert harm_txt.exit_code == 0, harm_txt.output
         assert "[APPLIED] Harmonize Lead Vox -> Harmony High" in harm_txt.output
         assert "Committed 1 op(s)" in harm_txt.output
+
+    # Negative duration_sec, extreme 1e308 timing overflow, and 10**400 midi_note/cents_offset OverflowError
+    _write_instance_file(
+        instances_dir,
+        uuid="11111111-0000-0000-0000-000000000001",
+        port=57001,
+        track_name="Lead Vox",
+    )
+    _write_instance_file(
+        instances_dir,
+        uuid="22222222-0000-0000-0000-000000000002",
+        port=57002,
+        track_name="Harmony High",
+    )
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.probe_port_status", lambda port, timeout=0.15: "open"
+    )
+    for bad_note, expected_err in [
+        ({**_make_note(1, 0.0, -0.1, 67)}, "Negative duration"),
+        ({**_make_note(1, 1e308, 1e308, 67)}, "Non-finite timing span"),
+    ]:
+        t = raw_handler_factory([bad_note], [_make_note(2, 0.0, 0.5, 67)])
+        monkeypatch.setattr(
+            "pitchnet_reaper.cli.PitchNetClient",
+            lambda base_url, timeout=10.0, _t=t: PitchNetClient(
+                base_url, timeout=timeout, transport=_t
+            ),
+        )
+        insp_bad = runner.invoke(main, ["inspect", "--track", "Lead Vox", "--json"])
+        assert insp_bad.exit_code == 1
+        assert expected_err in json.loads(insp_bad.stderr)["error"]
+
+        harm_bad = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Lead Vox",
+                "--dst",
+                "Harmony High",
+                "--interval",
+                "3rd",
+                "--dry-run",
+                "--json",
+            ],
+        )
+        assert harm_bad.exit_code == 1
+        assert expected_err in json.loads(harm_bad.stderr)["error"]
+
+    huge_midi_bytes = (
+        b'[{"id":1,"start_sec":0.0,"duration_sec":0.5,"midi_note":'
+        + (b"1" + b"0" * 400)
+        + b',"cents_offset":0.0,"is_breath_or_sibilant":false}]'
+    )
+
+    def huge_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/state":
+            return httpx.Response(
+                200,
+                json={"track_name": "Lead Vox", "key": "G", "scale": "major", "bpm": 120.0},
+            )
+        return httpx.Response(200, content=huge_midi_bytes)
+
+    huge_transport = httpx.MockTransport(huge_handler)
+    monkeypatch.setattr(
+        "pitchnet_reaper.cli.PitchNetClient",
+        lambda base_url, timeout=10.0: PitchNetClient(
+            base_url, timeout=timeout, transport=huge_transport
+        ),
+    )
+    huge_harm = runner.invoke(
+        main,
+        [
+            "harmonize",
+            "--src",
+            "Lead Vox",
+            "--dst",
+            "Lead Vox",
+            "--interval",
+            "3rd",
+            "--dry-run",
+            "--json",
+        ],
+    )
+    assert huge_harm.exit_code == 1
+    assert json.loads(huge_harm.stderr)["ok"] is False
+
+    # ls --prune-stale probes each instance only once (single pass)
+    monkeypatch.undo()
+    monkeypatch.setenv("PITCHNET_IPC_DIR", str(instances_dir))
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+    probe_counts: dict[int, int] = {}
+
+    def counting_probe(port: int, timeout: float = 0.15) -> str:
+        probe_counts[port] = probe_counts.get(port, 0) + 1
+        return "open"
+
+    monkeypatch.setattr("pitchnet_reaper.discovery.probe_port_status", counting_probe)
+    ls_single_pass = runner.invoke(main, ["ls", "--prune-stale", "--json"])
+    assert ls_single_pass.exit_code == 0, ls_single_pass.output
+    assert probe_counts == {57001: 1, 57002: 1}

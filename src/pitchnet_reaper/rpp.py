@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pitchnet_reaper.client import parse_finite_float, reject_non_finite_constant
 from pitchnet_reaper.theory import Chord, try_parse_chord
 
 
@@ -352,7 +353,11 @@ def _finalize_midi_item(item: _MidiItemState, track: RppTrack, project: RppProje
 
     ppq = take.ppq if take.ppq > 0 else 960
     playrate = take.playrate if take.playrate > 0 else 1.0
+    if not math.isfinite(item.position_sec):
+        return
     item_end_sec = item.position_sec + item.length_sec if item.length_sec > 0 else None
+    if item_end_sec is not None and not math.isfinite(item_end_sec):
+        return
 
     for (channel, pitch), (start_tick, vel) in take.active_notes.items():
         end_tick = max(take.source_length_ticks, start_tick + ppq // 4)
@@ -362,6 +367,8 @@ def _finalize_midi_item(item: _MidiItemState, track: RppTrack, project: RppProje
     item_start_qn = project.sec_to_qn(item.position_sec)
     local_bpm = project.bpm_at(item.position_sec)
     soffs_qn = take.soffs_sec * local_bpm / 60.0
+    if not (math.isfinite(item_start_qn) and math.isfinite(local_bpm) and math.isfinite(soffs_qn)):
+        return
 
     def _tick_to_sec(tick: int) -> float:
         raw_qn = tick / ppq
@@ -375,12 +382,14 @@ def _finalize_midi_item(item: _MidiItemState, track: RppTrack, project: RppProje
 
     for k in range(loop_iterations):
         loop_offset_ticks = k * take.source_length_ticks
-        if k > 0 and item_end_sec is not None and _tick_to_sec(loop_offset_ticks) >= item_end_sec - 1e-9:
-            break
+        if k > 0 and item_end_sec is not None:
+            loop_start_sec = _tick_to_sec(loop_offset_ticks)
+            if not math.isfinite(loop_start_sec) or loop_start_sec >= item_end_sec - 1e-9:
+                break
         for pitch, vel, channel, start_tick, end_tick in take.raw_notes_ticks:
             start_sec = _tick_to_sec(start_tick + loop_offset_ticks)
             end_sec = _tick_to_sec(end_tick + loop_offset_ticks)
-            if end_sec <= start_sec:
+            if not (math.isfinite(start_sec) and math.isfinite(end_sec)) or end_sec <= start_sec:
                 continue
             if item_end_sec is not None:
                 if start_sec >= item_end_sec or end_sec <= item.position_sec:
@@ -391,7 +400,7 @@ def _finalize_midi_item(item: _MidiItemState, track: RppTrack, project: RppProje
                 clipped_start = start_sec
                 clipped_end = end_sec
             dur_sec = clipped_end - clipped_start
-            if dur_sec <= 1e-9:
+            if not math.isfinite(dur_sec) or dur_sec <= 1e-9:
                 continue
             track.midi_notes.append(
                 MidiNote(
@@ -679,7 +688,11 @@ def load_chords_json(path: Path | str) -> ChordGuide:
     """Load chord markers and optional MIDI guide notes from a JSON sidecar file."""
     file_path = Path(path)
     try:
-        data: Any = json.loads(file_path.read_text(encoding="utf-8"))
+        data: Any = json.loads(
+            file_path.read_text(encoding="utf-8"),
+            parse_float=parse_finite_float,
+            parse_constant=reject_non_finite_constant,
+        )
     except (
         OSError,
         UnicodeDecodeError,
