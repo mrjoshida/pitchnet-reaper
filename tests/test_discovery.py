@@ -1,0 +1,225 @@
+"""Tests for PitchNet instance descriptor discovery and REAPER track matching."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from pitchnet_reaper.discovery import (
+    ENV_IPC_DIR,
+    InstanceAmbiguousError,
+    InstanceNotFoundError,
+    discover_instances,
+    get_instances_dir,
+    is_pid_alive,
+    load_descriptor,
+    match_instances_to_rpp,
+    prune_stale_descriptors,
+    resolve_instance,
+)
+from pitchnet_reaper.rpp import parse_rpp_text
+
+
+def _write_descriptor(
+    directory: Path,
+    filename: str,
+    *,
+    uuid: str,
+    pid: int,
+    port: int,
+    track_name: str,
+    fmt: str = "VST3",
+    sample_rate: float = 48000.0,
+) -> Path:
+    path = directory / filename
+    payload = {
+        "uuid": uuid,
+        "pid": pid,
+        "port": port,
+        "track_name": track_name,
+        "format": fmt,
+        "sample_rate": sample_rate,
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def test_get_instances_dir_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(ENV_IPC_DIR, str(tmp_path))
+    assert get_instances_dir() == tmp_path
+    explicit = tmp_path / "custom"
+    assert get_instances_dir(explicit) == explicit
+
+
+def test_is_pid_alive_handles_permission_and_lookup_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert is_pid_alive(os.getpid()) is True
+    assert is_pid_alive(0) is False
+    assert is_pid_alive(-10) is False
+
+    def raise_lookup(pid: int, sig: int) -> None:
+        raise ProcessLookupError
+
+    def raise_perm(pid: int, sig: int) -> None:
+        raise PermissionError
+
+    monkeypatch.setattr(os, "kill", raise_lookup)
+    assert is_pid_alive(99999) is False
+
+    monkeypatch.setattr(os, "kill", raise_perm)
+    assert is_pid_alive(12345) is True
+
+
+def test_load_descriptor_rejects_malformed_and_invalid_schemas(tmp_path: Path) -> None:
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{not valid json", encoding="utf-8")
+    assert load_descriptor(bad_json) is None
+
+    bool_pid = tmp_path / "bool_pid.json"
+    bool_pid.write_text(
+        json.dumps(
+            {
+                "uuid": "abc",
+                "pid": True,
+                "port": 50000,
+                "track_name": "Vox",
+                "format": "VST3",
+                "sample_rate": 48000,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_descriptor(bool_pid) is None
+
+    bad_port = tmp_path / "bad_port.json"
+    bad_port.write_text(
+        json.dumps(
+            {
+                "uuid": "abc",
+                "pid": os.getpid(),
+                "port": 70000,
+                "track_name": "Vox",
+                "format": "VST3",
+                "sample_rate": 48000,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_descriptor(bad_port) is None
+
+
+def test_discover_filters_and_prunes_stale_descriptors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live_pid = os.getpid()
+    dead_pid = 999998
+
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.is_pid_alive",
+        lambda pid: pid == live_pid,
+    )
+
+    live_file = _write_descriptor(
+        tmp_path,
+        "1111.json",
+        uuid="11111111-0000-0000-0000-000000000001",
+        pid=live_pid,
+        port=54321,
+        track_name="Lead Vox",
+    )
+    dead_file = _write_descriptor(
+        tmp_path,
+        "2222.json",
+        uuid="22222222-0000-0000-0000-000000000002",
+        pid=dead_pid,
+        port=54322,
+        track_name="Old Vox",
+    )
+    (tmp_path / "corrupt.json").write_text("{broken", encoding="utf-8")
+
+    live_only = discover_instances(tmp_path)
+    assert [inst.track_name for inst in live_only] == ["Lead Vox"]
+    assert dead_file.exists()
+
+    with_stale = discover_instances(tmp_path, include_stale=True)
+    assert len(with_stale) == 2
+
+    removed = prune_stale_descriptors(tmp_path)
+    assert removed == [dead_file]
+    assert not dead_file.exists()
+    assert live_file.exists()
+
+
+def test_resolve_instance_by_track_and_uuid_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live_pid = os.getpid()
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+
+    _write_descriptor(
+        tmp_path,
+        "a.json",
+        uuid="aaaa1111-0000-0000-0000-000000000001",
+        pid=live_pid,
+        port=51001,
+        track_name="Lead Vox",
+    )
+    _write_descriptor(
+        tmp_path,
+        "b.json",
+        uuid="aaab2222-0000-0000-0000-000000000002",
+        pid=live_pid,
+        port=51002,
+        track_name="Harmony High",
+    )
+
+    assert resolve_instance("lead vox", tmp_path).port == 51001
+    assert resolve_instance("AAAB2222", tmp_path).track_name == "Harmony High"
+
+    with pytest.raises(InstanceAmbiguousError):
+        resolve_instance("aaa", tmp_path)
+
+    with pytest.raises(InstanceNotFoundError):
+        resolve_instance("Drums", tmp_path)
+
+
+def test_match_instances_to_rpp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+    _write_descriptor(
+        tmp_path,
+        "a.json",
+        uuid="1111-uuid",
+        pid=os.getpid(),
+        port=51001,
+        track_name="Lead Vox",
+    )
+    _write_descriptor(
+        tmp_path,
+        "b.json",
+        uuid="2222-uuid",
+        pid=os.getpid(),
+        port=51002,
+        track_name="Unmatched Track",
+    )
+
+    rpp = parse_rpp_text(
+        """
+        <REAPER_PROJECT 0.1 "7.0"
+          <TRACK
+            NAME "Guide Piano"
+          >
+          <TRACK
+            NAME "lead vox"
+          >
+        >
+        """
+    )
+    instances = discover_instances(tmp_path)
+    matched = match_instances_to_rpp(instances, rpp)
+    by_name = {item["track_name"]: item for item in matched}
+
+    assert by_name["Lead Vox"]["rpp_track_index"] == 2
+    assert by_name["Lead Vox"]["rpp_track_name"] == "lead vox"
+    assert by_name["Unmatched Track"]["rpp_track_index"] is None
