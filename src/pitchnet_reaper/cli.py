@@ -13,7 +13,10 @@ import click
 from pitchnet_reaper.client import BridgeError, PitchNetClient
 from pitchnet_reaper.discovery import (
     DiscoveryError,
+    InstanceDescriptor,
+    InstanceNotFoundError,
     discover_instances,
+    find_exact_uuid_instance,
     match_instances_to_rpp,
     prune_stale_descriptors,
     resolve_instance,
@@ -38,10 +41,56 @@ from pitchnet_reaper.theory import (
 
 def _fail(ctx: click.Context, exc: Exception, as_json: bool) -> None:
     if as_json:
-        click.echo(json.dumps({"ok": False, "error": str(exc)}), err=True)
+        click.echo(json.dumps({"ok": False, "error": str(exc)}, allow_nan=False), err=True)
     else:
         click.echo(f"Error: {exc}", err=True)
     ctx.exit(1)
+
+
+def _echo_json(ctx: click.Context, payload: dict[str, Any]) -> None:
+    try:
+        rendered = json.dumps(payload, indent=2, allow_nan=False)
+    except ValueError as exc:
+        _fail(ctx, exc, True)
+        return
+    click.echo(rendered)
+
+
+def _require_int(value: Any, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"Expected integer for {field}, got {type(value).__name__}")
+    return value
+
+
+def _require_float(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"Expected number for {field}, got {type(value).__name__}")
+    return float(value)
+
+
+def _warn_if_stub(inst: InstanceDescriptor, as_json: bool, role_label: str = "target") -> None:
+    if not as_json and inst.is_ara_stub:
+        click.echo(
+            f"Warning: {role_label} instance {inst.uuid} ({inst.track_name!r}) is an ARA playback stub.",
+            err=True,
+        )
+
+
+def _resolve_cli_instance(
+    identifier: str,
+    instances_dir: Path | None,
+    *,
+    instances: list[InstanceDescriptor] | None = None,
+) -> InstanceDescriptor:
+    if instances is None:
+        return resolve_instance(identifier, instances_dir)
+    try:
+        return resolve_instance(identifier, instances=instances)
+    except InstanceNotFoundError:
+        exact = find_exact_uuid_instance(identifier, instances_dir)
+        if exact is not None:
+            return exact
+        raise
 
 
 def _load_optional_context(
@@ -182,7 +231,7 @@ def main() -> None:
     "include_stubs",
     is_flag=True,
     default=False,
-    help="Include secondary empty ARA playback stubs.",
+    help="Include secondary empty or unhydrated ARA playback stubs.",
 )
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
 @click.pass_context
@@ -200,7 +249,7 @@ def ls_cmd(
         instances = discover_instances(instances_dir, include_stubs=include_stubs)
         project = parse_rpp(rpp_path) if rpp_path is not None else None
         matched = match_instances_to_rpp(instances, project)
-    except (DiscoveryError, RppParseError, OSError) as exc:
+    except (DiscoveryError, RppParseError, ValueError, OSError) as exc:
         _fail(ctx, exc, as_json)
         return
 
@@ -211,7 +260,7 @@ def ls_cmd(
             "pruned_count": len(pruned_paths),
             "pruned_paths": [str(p) for p in pruned_paths],
         }
-        click.echo(json.dumps(payload, indent=2))
+        _echo_json(ctx, payload)
         return
 
     if prune_stale and pruned_paths:
@@ -221,7 +270,8 @@ def ls_cmd(
         click.echo("No live PitchNet instances found.")
         return
 
-    header = f"{'UUID':<10} {'TRACK':<20} {'PORT':<7} {'PID':<8} {'FMT':<6} {'ROLE':<18} {'RPP TRACK'}"
+    uuid_width = 38 if include_stubs else 10
+    header = f"{'UUID':<{uuid_width}} {'TRACK':<20} {'PORT':<7} {'PID':<8} {'FMT':<6} {'ROLE':<18} {'RPP TRACK'}"
     click.echo(header)
     click.echo("-" * len(header))
     for item in matched:
@@ -230,8 +280,9 @@ def ls_cmd(
             if item["rpp_track_index"] is not None
             else "-"
         )
+        uuid_display = item["uuid"] if include_stubs else item["uuid"][:8]
         click.echo(
-            f"{item['uuid'][:8]:<10} "
+            f"{uuid_display:<{uuid_width}} "
             f"{item['track_name']:<20} "
             f"{item['port']:<7} "
             f"{item['pid']:<8} "
@@ -277,6 +328,7 @@ def inspect_cmd(
     """Inspect active PitchNet note blobs alongside REAPER chords and MIDI guides."""
     try:
         inst = resolve_instance(track, instances_dir)
+        _warn_if_stub(inst, as_json, "target")
         project, guide = _load_optional_context(rpp_path, chords_path)
         with PitchNetClient(inst.base_url) as client:
             state = client.get_state()
@@ -285,7 +337,9 @@ def inspect_cmd(
         if not isinstance(state, dict):
             raise BridgeError("GET /state returned a non-object payload")
         raw_playhead = state.get("playhead_sec", 0.0)
-        playhead_sec = float(0.0 if raw_playhead is None else raw_playhead)
+        playhead_sec = (
+            0.0 if raw_playhead is None else _require_float(raw_playhead, "playhead_sec")
+        )
 
         enriched_notes: list[dict[str, Any]] = []
         for note in notes:
@@ -294,11 +348,11 @@ def inspect_cmd(
             mid_sec = _note_midpoint(note)
             chord_obj = _active_chord_at(mid_sec, project, guide)
             guide_notes = _guide_notes_at(mid_sec, project, guide)
-            note_id = int(note["id"])
-            start_sec = float(note["start_sec"])
-            duration_sec = float(note["duration_sec"])
-            cents_offset = float(note.get("cents_offset", 0.0))
-            midi_val = int(note["midi_note"])
+            note_id = _require_int(note["id"], "note.id")
+            start_sec = _require_float(note["start_sec"], "note.start_sec")
+            duration_sec = _require_float(note["duration_sec"], "note.duration_sec")
+            cents_offset = _require_float(note.get("cents_offset", 0.0), "note.cents_offset")
+            midi_val = _require_int(note["midi_note"], "note.midi_note")
             enriched = dict(note)
             enriched["id"] = note_id
             enriched["start_sec"] = start_sec
@@ -338,13 +392,13 @@ def inspect_cmd(
             "state": state,
             "notes": enriched_notes,
         }
-        click.echo(json.dumps(payload, indent=2))
+        _echo_json(ctx, payload)
         return
 
     click.echo(
-        f"Track: {state.get('track_name', inst.track_name)} | "
-        f"Key: {state.get('key', '')} {state.get('scale', '')} | "
-        f"BPM: {state.get('bpm', '')} | "
+        f"Track: {state.get('track_name') or inst.track_name} | "
+        f"Key: {state.get('key') or ''} {state.get('scale') or ''} | "
+        f"BPM: {state.get('bpm') or ''} | "
         f"Playhead: {playhead_sec:.3f}s | "
         f"Regions: {state.get('region_count', 0)}"
     )
@@ -436,9 +490,15 @@ def harmonize_cmd(
         if not math.isfinite(max_gap) or max_gap < 0:
             raise ValueError("--max-gap must be a finite number >= 0")
         iv_spec = parse_interval(interval)
-        instances = discover_instances(instances_dir, include_stubs=True)
-        src_inst = resolve_instance(src, instances=instances)
-        dst_inst = resolve_instance(dst, instances=instances)
+        instances = discover_instances(instances_dir, include_stubs=False)
+        src_inst = _resolve_cli_instance(src, instances_dir, instances=instances)
+        if src.strip().lower() == dst.strip().lower():
+            dst_inst = src_inst
+        else:
+            dst_inst = _resolve_cli_instance(dst, instances_dir, instances=instances)
+        _warn_if_stub(src_inst, as_json, "source")
+        if dst_inst.uuid != src_inst.uuid:
+            _warn_if_stub(dst_inst, as_json, "destination")
         project, guide = _load_optional_context(rpp_path, chords_path)
 
         with PitchNetClient(src_inst.base_url) as src_client:
@@ -451,8 +511,8 @@ def harmonize_cmd(
             scale_obj = parse_scale(guide.scale)
         else:
             scale_obj = parse_scale_from_state(
-                str(src_state.get("key", "")),
-                str(src_state.get("scale", "")),
+                str(src_state.get("key") or ""),
+                str(src_state.get("scale") or ""),
             )
 
         if iv_spec.semitones is None and iv_spec.steps != 0 and len(scale_obj.pitch_classes) != 7:
@@ -478,7 +538,7 @@ def harmonize_cmd(
             if dst_note.get("is_breath_or_sibilant", False):
                 continue
 
-            note_id = int(dst_note["id"])
+            note_id = _require_int(dst_note["id"], "note.id")
             if same_instance:
                 matched_src = dst_note
             else:
@@ -489,10 +549,10 @@ def harmonize_cmd(
 
             mid_sec = _note_midpoint(dst_note)
             active_chord = _active_chord_at(mid_sec, project, guide)
-            src_midi = int(matched_src["midi_note"])
-            dst_midi = int(dst_note["midi_note"])
-            src_cents = float(matched_src.get("cents_offset", 0.0))
-            dst_cents = float(dst_note.get("cents_offset", 0.0))
+            src_midi = _require_int(matched_src["midi_note"], "src_note.midi_note")
+            dst_midi = _require_int(dst_note["midi_note"], "dst_note.midi_note")
+            src_cents = _require_float(matched_src.get("cents_offset", 0.0), "src_note.cents_offset")
+            dst_cents = _require_float(dst_note.get("cents_offset", 0.0), "dst_note.cents_offset")
             harmony = compute_harmony_shift(src_midi, iv_spec, scale_obj, chord=active_chord)
 
             dst_exact = float(dst_midi) + dst_cents / 100.0
@@ -507,8 +567,8 @@ def harmonize_cmd(
             planned.append(
                 {
                     "dst_id": note_id,
-                    "src_id": int(matched_src["id"]),
-                    "start_sec": float(dst_note["start_sec"]),
+                    "src_id": _require_int(matched_src["id"], "src_note.id"),
+                    "start_sec": _require_float(dst_note["start_sec"], "dst_note.start_sec"),
                     "src_midi": src_midi,
                     "src_note": midi_to_note_name(src_midi),
                     "src_cents": src_cents,
@@ -559,7 +619,7 @@ def harmonize_cmd(
             "skipped_unaligned": skipped_unaligned,
             "response": api_response,
         }
-        click.echo(json.dumps(payload, indent=2))
+        _echo_json(ctx, payload)
         return
 
     mode = "DRY RUN" if dry_run else "APPLIED"
@@ -635,6 +695,7 @@ def tighten_cmd(
         if not math.isfinite(center) or not math.isfinite(drift):
             raise ValueError("--center and --drift must be finite numbers in 0..100")
         inst = resolve_instance(track, instances_dir)
+        _warn_if_stub(inst, as_json, "target")
         explicit_ids = _parse_note_ids_arg(note_ids_raw) if note_ids_raw is not None else None
 
         with PitchNetClient(inst.base_url) as client:
@@ -643,8 +704,8 @@ def tighten_cmd(
                 parse_scale(scale_spec)
                 if scale_spec is not None
                 else parse_scale_from_state(
-                    str(state.get("key", "")),
-                    str(state.get("scale", "")),
+                    str(state.get("key") or ""),
+                    str(state.get("scale") or ""),
                 )
             )
             if explicit_ids is not None:
@@ -652,7 +713,7 @@ def tighten_cmd(
             else:
                 notes = client.get_notes()
                 target_ids = [
-                    int(n["id"])
+                    _require_int(n["id"], "note.id")
                     for n in notes
                     if not n.get("is_breath_or_sibilant", False)
                 ]
@@ -696,7 +757,7 @@ def tighten_cmd(
             "request": request_payload,
             "response": api_response,
         }
-        click.echo(json.dumps(payload, indent=2))
+        _echo_json(ctx, payload)
         return
 
     if not target_ids:

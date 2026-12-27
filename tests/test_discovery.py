@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 from pathlib import Path
 
+import httpx
 import pytest
 
 from pitchnet_reaper.discovery import (
     ENV_IPC_DIR,
     InstanceAmbiguousError,
+    InstanceDescriptor,
     InstanceNotFoundError,
+    _probe_candidate_activity,
     discover_instances,
     get_instances_dir,
     is_pid_alive,
+    is_playback_only_ara_stub,
     is_port_reachable,
     load_descriptor,
     match_instances_to_rpp,
@@ -508,3 +511,494 @@ def test_load_descriptor_tolerates_malformed_optional_fields(tmp_path: Path) -> 
     assert desc.has_editor is False
     assert desc.has_project is None
     assert desc.note_count is None
+
+
+def test_load_descriptor_hardening_and_to_dict_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert is_pid_alive(True) is False  # type: ignore[arg-type]
+    assert is_pid_alive(10**20) is False
+
+    # pid > INT32_MAX
+    big_pid = tmp_path / "big_pid.json"
+    big_pid.write_text(
+        json.dumps(
+            {
+                "uuid": "pid-big",
+                "pid": 10**20,
+                "port": 54001,
+                "track_name": "Vox",
+                "format": "VST3",
+                "sample_rate": 48000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_descriptor(big_pid) is None
+
+    # 400-digit integer sample_rate triggers OverflowError in float()
+    big_sr = tmp_path / "big_sr.json"
+    big_sr.write_text(
+        '{"uuid":"sr-big","pid":123,"port":54001,"track_name":"Vox","format":"VST3","sample_rate":'
+        + ("9" * 400)
+        + "}",
+        encoding="utf-8",
+    )
+    assert load_descriptor(big_sr) is None
+
+    # >4300-digit integer triggers ValueError in json.loads()
+    huge_int = tmp_path / "huge_int.json"
+    huge_int.write_text(
+        '{"uuid":"huge","pid":' + ("1" * 4500) + ',"port":54001,"track_name":"Vox","format":"VST3","sample_rate":48000}',
+        encoding="utf-8",
+    )
+    assert load_descriptor(huge_int) is None
+
+    # >1 MiB descriptor file rejected
+    oversized = tmp_path / "oversized.json"
+    oversized.write_text(
+        json.dumps(
+            {
+                "uuid": "big",
+                "pid": os.getpid(),
+                "port": 54001,
+                "track_name": "A" * (1_048_576 + 100),
+                "format": "VST3",
+                "sample_rate": 48000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert load_descriptor(oversized) is None
+
+    # Whitespace-padded role and invalid negative/float/string note_count
+    for idx, bad_nc in enumerate([-1, 1.5, "5"]):
+        p = tmp_path / f"bad_nc_{idx}.json"
+        p.write_text(
+            json.dumps(
+                {
+                    "uuid": f"nc-{idx}",
+                    "pid": os.getpid(),
+                    "port": 54001,
+                    "track_name": "Vox",
+                    "format": "VST3",
+                    "sample_rate": 48000.0,
+                    "role": "  ara_playback_stub  ",
+                    "note_count": bad_nc,
+                }
+            ),
+            encoding="utf-8",
+        )
+        d = load_descriptor(p)
+        assert d is not None
+        assert d.role == "ara_playback_stub"
+        assert d.is_ara_stub is True
+        assert d.note_count is None
+
+    # Legacy 6-field descriptor defaults in to_dict()
+    legacy = _write_descriptor(
+        tmp_path,
+        "legacy.json",
+        uuid="legacy-1111",
+        pid=os.getpid(),
+        port=54002,
+        track_name="Legacy Vox",
+    )
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+    legacy_desc = load_descriptor(legacy)
+    assert legacy_desc is not None
+    assert legacy_desc.to_dict() == {
+        "uuid": "legacy-1111",
+        "pid": os.getpid(),
+        "port": 54002,
+        "track_name": "Legacy Vox",
+        "format": "VST3",
+        "sample_rate": 48000.0,
+        "base_url": "http://127.0.0.1:54002",
+        "alive": True,
+        "path": str(legacy),
+        "role": "primary",
+        "ara_bound": False,
+        "ara_roles": [],
+        "has_editor": False,
+        "has_project": None,
+        "note_count": None,
+    }
+
+
+def test_symlinks_duplicate_uuids_and_dead_stubs_in_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live_pid = os.getpid()
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: pid == live_pid)
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.probe_port_status",
+        lambda port, timeout=0.15: "open" if port == 54101 else "refused",
+    )
+
+    outside_target = tmp_path / "outside_target.txt"
+    outside_target.write_text(
+        json.dumps(
+            {
+                "uuid": "sym-uuid",
+                "pid": live_pid,
+                "port": 54101,
+                "track_name": "Symlink Vox",
+                "format": "VST3",
+                "sample_rate": 48000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    inst_dir = tmp_path / "instances"
+    inst_dir.mkdir()
+    valid_link = inst_dir / "valid_link.json"
+    valid_link.symlink_to(outside_target)
+    broken_link = inst_dir / "broken_link.json"
+    broken_link.symlink_to(tmp_path / "nonexistent.json")
+
+    assert load_descriptor(valid_link) is None
+    assert load_descriptor(broken_link) is None
+    assert discover_instances(inst_dir) == []
+    assert prune_stale_descriptors(inst_dir) == []
+    assert valid_link.is_symlink()
+    assert broken_link.is_symlink()
+    assert outside_target.exists()
+
+    # Dead/refused ARA stub must stay hidden when include_stale=True, include_stubs=False
+    dead_stub = inst_dir / "dead_stub.json"
+    dead_stub.write_text(
+        json.dumps(
+            {
+                "uuid": "dead-stub-0000",
+                "pid": 999991,
+                "port": 54199,
+                "track_name": "Lead Vox",
+                "format": "VST3",
+                "sample_rate": 48000.0,
+                "role": "ara_playback_stub",
+                "ara_bound": True,
+                "ara_roles": ["playback"],
+                "has_editor": False,
+                "has_project": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert discover_instances(inst_dir, include_stale=True, include_stubs=False) == []
+    assert len(discover_instances(inst_dir, include_stale=True, include_stubs=True)) == 1
+
+    # Duplicate UUID across two files deduplicates deterministically, preferring live over stale
+    dup_stale = _write_descriptor(
+        inst_dir,
+        "a_stale.json",
+        uuid="dup-uuid-1111",
+        pid=999991,
+        port=54101,
+        track_name="Lead Vox",
+    )
+    dup_live = _write_descriptor(
+        inst_dir,
+        "b_live.json",
+        uuid="dup-uuid-1111",
+        pid=live_pid,
+        port=54101,
+        track_name="Lead Vox",
+    )
+    assert dup_stale.exists() and dup_live.exists()
+    deduped = discover_instances(inst_dir, include_stale=True, include_stubs=False)
+    assert len(deduped) == 1
+    assert deduped[0].alive is True
+    assert deduped[0].path == dup_live
+
+
+def test_stub_filtering_in_track_and_uuid_prefix_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.probe_port_status",
+        lambda port, timeout=0.15: "open",
+    )
+
+    stub_only_dir = tmp_path / "stub_only"
+    stub_only_dir.mkdir()
+    stub_path = stub_only_dir / "stub.json"
+    stub_path.write_text(
+        json.dumps(
+            {
+                "uuid": "aaab2222-0000-0000-0000-000000000002",
+                "pid": os.getpid(),
+                "port": 52102,
+                "track_name": "Lead Vox",
+                "format": "VST3",
+                "sample_rate": 48000.0,
+                "role": "ara_playback_stub",
+                "ara_bound": True,
+                "ara_roles": ["playback"],
+                "has_editor": False,
+                "has_project": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Lone stub rejected by track name or prefix unless include_stubs=True or exact full UUID
+    with pytest.raises(InstanceNotFoundError):
+        resolve_instance("Lead Vox", stub_only_dir, probe_state=False)
+    with pytest.raises(InstanceNotFoundError):
+        resolve_instance("aaab", stub_only_dir, probe_state=False)
+    assert (
+        resolve_instance("Lead Vox", stub_only_dir, probe_state=False, include_stubs=True).port
+        == 52102
+    )
+    assert (
+        resolve_instance(
+            "aaab2222-0000-0000-0000-000000000002", stub_only_dir, probe_state=False
+        ).port
+        == 52102
+    )
+
+    # Prefix collision between primary (aaaa1111) and stub (aaab2222) resolves cleanly to primary
+    mixed_dir = tmp_path / "mixed"
+    mixed_dir.mkdir()
+    (mixed_dir / "primary.json").write_text(
+        json.dumps(
+            {
+                "uuid": "aaaa1111-0000-0000-0000-000000000001",
+                "pid": os.getpid(),
+                "port": 52101,
+                "track_name": "Lead Vox",
+                "format": "VST3",
+                "sample_rate": 48000.0,
+                "role": "primary",
+                "ara_bound": True,
+                "ara_roles": ["playback", "editor_view"],
+                "has_editor": True,
+                "has_project": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (mixed_dir / "stub.json").write_text(stub_path.read_text(encoding="utf-8"), encoding="utf-8")
+
+    assert resolve_instance("aa", mixed_dir, probe_state=False).port == 52101
+    with pytest.raises(InstanceNotFoundError):
+        resolve_instance("aaab", mixed_dir, probe_state=False)
+    assert resolve_instance("aaab", mixed_dir, probe_state=False, include_stubs=True).port == 52102
+    assert (
+        resolve_instance("aaab2222-0000-0000-0000-000000000002", mixed_dir, probe_state=False).port
+        == 52102
+    )
+
+
+def test_probe_candidate_activity_matrix(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from pitchnet_reaper.client import PitchNetClient
+
+    inst = InstanceDescriptor(
+        uuid="probe-1",
+        pid=os.getpid(),
+        port=55555,
+        track_name="Lead Vox",
+        format="VST3",
+        sample_rate=48000.0,
+        path=tmp_path / "probe.json",
+        alive=True,
+        has_project=True,
+        note_count=30,
+    )
+
+    def run_probe(
+        state_payload: dict[str, object] | Exception,
+        notes_payload: list[dict[str, object]] | None = None,
+        *,
+        status: int = 200,
+    ) -> str:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if isinstance(state_payload, Exception):
+                raise state_payload
+            if status >= 400:
+                return httpx.Response(status, json={"error": "boom"})
+            if request.url.path == "/state":
+                return httpx.Response(200, json=state_payload)
+            if request.url.path == "/notes":
+                return httpx.Response(200, json=notes_payload if notes_payload is not None else [])
+            return httpx.Response(404)
+
+        transport = httpx.MockTransport(handler)
+        monkeypatch.setattr(
+            "pitchnet_reaper.client.PitchNetClient",
+            lambda base_url, timeout=1.5: PitchNetClient(
+                base_url, timeout=timeout, transport=transport
+            ),
+        )
+        return _probe_candidate_activity(inst)
+
+    # Non-ARA empty track -> unknown (not stub!)
+    assert run_probe({"ara_bound": False, "has_project": False}) == "unknown"
+    # editor_renderer / editor_view / empty / malformed ara_roles with has_project=False -> unknown
+    assert (
+        run_probe({"ara_bound": True, "ara_roles": ["playback", "editor_renderer"], "has_project": False})
+        == "unknown"
+    )
+    assert (
+        run_probe({"ara_bound": True, "ara_roles": ["editor_renderer"], "has_project": False})
+        == "unknown"
+    )
+    assert run_probe({"ara_bound": True, "ara_roles": [], "has_project": False}) == "unknown"
+    assert (
+        run_probe({"ara_bound": True, "ara_roles": [123, " "], "has_project": False}) == "unknown"
+    )
+    assert (
+        run_probe(
+            {
+                "ara_bound": True,
+                "ara_roles": ["editor_renderer", " editor_view "],
+                "has_project": False,
+            }
+        )
+        == "unknown"
+    )
+    # Unhydrated primary -> unknown
+    assert (
+        run_probe(
+            {
+                "role": "primary",
+                "ara_bound": True,
+                "ara_roles": ["editor_renderer", "editor_view"],
+                "has_editor": False,
+                "has_project": False,
+            }
+        )
+        == "unknown"
+    )
+    # Real unhydrated archive-shell playback stub -> stub
+    assert (
+        run_probe(
+            {
+                "role": "primary",
+                "ara_bound": True,
+                "ara_roles": ["playback"],
+                "has_editor": False,
+                "has_project": False,
+                "note_count": 30,
+            }
+        )
+        == "stub"
+    )
+    # Contradictory role="ara_playback_stub" with has_project=True -> active
+    assert run_probe({"role": "ara_playback_stub", "has_project": True}) == "active"
+    # Case/whitespace padded role with has_project=False -> stub
+    assert run_probe({"role": "  ARA_Playback_Stub  ", "has_project": False}) == "stub"
+
+    # Omitted or malformed has_project with note_count=30 -> active
+    assert (
+        run_probe({"ara_bound": True, "ara_roles": ["playback"], "note_count": 30}) == "active"
+    )
+    assert (
+        run_probe(
+            {"ara_bound": True, "ara_roles": ["playback"], "has_project": "true", "note_count": 30}
+        )
+        == "active"
+    )
+    assert (
+        run_probe(
+            {"ara_bound": True, "ara_roles": ["playback"], "has_project": 1, "note_count": 30}
+        )
+        == "active"
+    )
+
+    # Stale descriptor note_count/has_project ignored when live /state returns note_count=0 & empty /notes
+    assert (
+        run_probe({"note_count": 0, "region_count": 0, "key": "C", "scale": "chromatic"}, [])
+        == "stub"
+    )
+    # Non-ARA region_count=1 C chromatic is unknown, not stub
+    assert (
+        run_probe({"note_count": 0, "region_count": 1, "key": "C", "scale": "chromatic"}, [])
+        == "unknown"
+    )
+    # Omitted region_count -> unknown
+    assert run_probe({"key": "C", "scale": "chromatic"}, []) == "unknown"
+    # Non-default key with region_count=0 -> unknown
+    assert run_probe({"region_count": 0, "key": "G", "scale": "major"}, []) == "unknown"
+    # Explicit ara_bound=False never stub in legacy path
+    assert (
+        run_probe({"ara_bound": False, "region_count": 0, "key": "C", "scale": "chromatic"}, [])
+        == "unknown"
+    )
+    # Legacy ara_bound=True playback-only with empty live notes -> stub
+    assert (
+        run_probe(
+            {"ara_bound": True, "ara_roles": ["playback"], "has_editor": False, "region_count": 1},
+            [],
+        )
+        == "stub"
+    )
+    # Bool note_count must not be treated as 1 > 0
+    assert run_probe({"note_count": True}, []) == "unknown"
+
+    # HTTP 500 and timeout -> unknown
+    assert run_probe({}, status=500) == "unknown"
+    assert run_probe(httpx.ReadTimeout("timed out")) == "unknown"
+    assert is_playback_only_ara_stub("ara_playback_stub", False, (), False, True) is False
+
+
+def test_resolve_three_way_pool_short_circuit_and_multiple_explicit_stubs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid = os.getpid()
+
+    def make_inst(uuid: str, port: int, role: str = "primary") -> InstanceDescriptor:
+        return InstanceDescriptor(
+            uuid=uuid,
+            pid=pid,
+            port=port,
+            track_name="Lead Vox",
+            format="VST3",
+            sample_rate=48000.0,
+            path=tmp_path / f"{uuid}.json",
+            alive=True,
+            role=role,
+        )
+
+    i1, i2, i3 = make_inst("1111", 56001), make_inst("2222", 56002), make_inst("3333", 56003)
+
+    # 1 active + 1 stub + 1 unknown -> ambiguous
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery._probe_candidate_activity",
+        lambda inst, timeout=1.5: {56001: "active", 56002: "stub", 56003: "unknown"}[inst.port],
+    )
+    with pytest.raises(InstanceAmbiguousError):
+        resolve_instance("Lead Vox", instances=[i1, i2, i3])
+
+    # 1 active + 2 stubs -> resolves to active
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery._probe_candidate_activity",
+        lambda inst, timeout=1.5: "active" if inst.port == 56001 else "stub",
+    )
+    assert resolve_instance("Lead Vox", instances=[i1, i2, i3]).port == 56001
+
+    # 2 active + 1 stub -> short-circuits after 2nd active (3rd never probed)
+    probed: list[int] = []
+
+    def probe_two_active(inst: InstanceDescriptor, timeout: float = 1.5) -> str:
+        probed.append(inst.port)
+        return "active" if inst.port in (56001, 56002) else "stub"
+
+    monkeypatch.setattr("pitchnet_reaper.discovery._probe_candidate_activity", probe_two_active)
+    with pytest.raises(InstanceAmbiguousError):
+        resolve_instance("Lead Vox", instances=[i1, i2, i3])
+    assert probed == [56001, 56002]
+
+    # 2 explicit ara_playback_stub instances with same name/PID -> zero HTTP probes, ambiguous
+    s1 = make_inst("stub-1", 56011, role="ara_playback_stub")
+    s2 = make_inst("stub-2", 56012, role="ara_playback_stub")
+    stub_probed: list[int] = []
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery._probe_candidate_activity",
+        lambda inst, timeout=1.5: stub_probed.append(inst.port) or "stub",
+    )
+    with pytest.raises(InstanceAmbiguousError):
+        resolve_instance("Lead Vox", instances=[s1, s2], include_stubs=True)
+    assert stub_probed == []

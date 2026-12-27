@@ -7,6 +7,7 @@ import json
 import math
 import os
 import socket
+import stat
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -16,6 +17,8 @@ if TYPE_CHECKING:
 
 DEFAULT_INSTANCES_DIR = Path("/tmp/pitchnet/instances")
 ENV_IPC_DIR = "PITCHNET_IPC_DIR"
+MAX_DESCRIPTOR_BYTES = 1_048_576
+_MAX_INT32_PID = 0x7FFFFFFF
 
 
 class DiscoveryError(Exception):
@@ -51,8 +54,14 @@ class InstanceDescriptor:
 
     @property
     def is_ara_stub(self) -> bool:
-        """Return True when this instance is an empty secondary ARA playback stub."""
-        return self.role == "ara_playback_stub"
+        """Return True when this instance is an empty or unhydrated ARA playback stub."""
+        return is_playback_only_ara_stub(
+            self.role,
+            self.ara_bound,
+            self.ara_roles,
+            self.has_editor,
+            self.has_project,
+        )
 
     @property
     def base_url(self) -> str:
@@ -92,7 +101,7 @@ def get_instances_dir(instances_dir: Path | str | None = None) -> Path:
 
 def is_pid_alive(pid: int) -> bool:
     """Check whether a process ID is alive using os.kill(pid, 0)."""
-    if pid <= 0:
+    if not _is_int(pid) or pid <= 0 or pid > _MAX_INT32_PID:
         return False
     try:
         os.kill(pid, 0)
@@ -100,7 +109,7 @@ def is_pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, OverflowError, ValueError):
         return False
     return True
 
@@ -141,14 +150,78 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _normalize_ara_roles(raw: Any, *, strict: bool = False) -> tuple[str, ...] | None:
+    """Normalize an ARA roles sequence, returning None when malformed."""
+    if not isinstance(raw, (list, tuple)):
+        return None
+    normalized: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            if strict:
+                return None
+            continue
+        cleaned = item.strip()
+        normalized.append(cleaned.lower() if strict else cleaned)
+    return tuple(normalized)
+
+
+def is_playback_only_ara_stub(
+    role: Any,
+    ara_bound: Any,
+    ara_roles: Any,
+    has_editor: Any,
+    has_project: Any,
+) -> bool:
+    """Return True only for confirmed secondary or unhydrated ARA playback stubs."""
+    if type(has_project) is bool and has_project is True:
+        return False
+    role_norm = role.strip().lower() if isinstance(role, str) else ""
+    if role_norm == "ara_playback_stub":
+        return True
+    roles_norm = _normalize_ara_roles(ara_roles, strict=True)
+    if roles_norm is None:
+        return False
+    return bool(
+        ara_bound is True
+        and roles_norm == ("playback",)
+        and has_editor is not True
+        and type(has_project) is bool
+        and has_project is False
+    )
+
+
 def load_descriptor(path: Path) -> InstanceDescriptor | None:
     """Load and validate an instance descriptor JSON file, returning None if invalid."""
+    if path.is_symlink():
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        if path.is_symlink() or not path.is_file():
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_DESCRIPTOR_BYTES:
             return None
-        raw_text = path.read_text(encoding="utf-8")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            raw_bytes = handle.read(MAX_DESCRIPTOR_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    if len(raw_bytes) > MAX_DESCRIPTOR_BYTES:
+        return None
+
+    try:
+        raw_text = raw_bytes.decode("utf-8")
         data = json.loads(raw_text)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OverflowError):
         return None
 
     if not isinstance(data, dict):
@@ -163,7 +236,7 @@ def load_descriptor(path: Path) -> InstanceDescriptor | None:
 
     if not isinstance(uuid, str) or not uuid.strip():
         return None
-    if not _is_int(pid) or pid <= 0:
+    if not _is_int(pid) or pid <= 0 or pid > _MAX_INT32_PID:
         return None
     if not _is_int(port) or not (1 <= port <= 65535):
         return None
@@ -171,7 +244,13 @@ def load_descriptor(path: Path) -> InstanceDescriptor | None:
         return None
     if not isinstance(fmt, str):
         return None
-    if not _is_number(sample_rate) or not math.isfinite(float(sample_rate)) or float(sample_rate) <= 0:
+    if not _is_number(sample_rate):
+        return None
+    try:
+        sample_rate_val = float(sample_rate)
+    except (ValueError, OverflowError):
+        return None
+    if not math.isfinite(sample_rate_val) or sample_rate_val <= 0:
         return None
 
     raw_role = data.get("role")
@@ -180,12 +259,7 @@ def load_descriptor(path: Path) -> InstanceDescriptor | None:
     raw_ara_bound = data.get("ara_bound")
     ara_bound = raw_ara_bound if isinstance(raw_ara_bound, bool) else False
 
-    raw_ara_roles = data.get("ara_roles")
-    ara_roles = (
-        tuple(item.strip() for item in raw_ara_roles if isinstance(item, str) and item.strip())
-        if isinstance(raw_ara_roles, list)
-        else ()
-    )
+    ara_roles = _normalize_ara_roles(data.get("ara_roles"), strict=False) or ()
 
     raw_has_editor = data.get("has_editor")
     has_editor = raw_has_editor if isinstance(raw_has_editor, bool) else False
@@ -202,7 +276,7 @@ def load_descriptor(path: Path) -> InstanceDescriptor | None:
         port=port,
         track_name=track_name,
         format=fmt,
-        sample_rate=float(sample_rate),
+        sample_rate=sample_rate_val,
         path=path,
         alive=is_pid_alive(pid),
         role=role,
@@ -227,7 +301,7 @@ def discover_instances(
     if not dir_path.is_dir():
         return []
 
-    results: list[InstanceDescriptor] = []
+    by_uuid: dict[str, InstanceDescriptor] = {}
     for json_path in sorted(dir_path.glob("*.json")):
         if json_path.is_symlink() or not json_path.is_file():
             continue
@@ -237,27 +311,29 @@ def discover_instances(
                 _safe_unlink(json_path)
             continue
 
+        candidate: InstanceDescriptor | None = None
         if not desc.alive:
             if prune_stale:
                 _safe_unlink(json_path)
-            elif include_stale:
-                results.append(replace(desc, alive=False))
+            elif include_stale and (include_stubs or not desc.is_ara_stub):
+                candidate = replace(desc, alive=False)
+        elif probe_port and (port_status := probe_port_status(desc.port)) != "open":
+            if prune_stale and port_status == "refused":
+                _safe_unlink(json_path)
+            elif include_stale and (include_stubs or not desc.is_ara_stub):
+                candidate = replace(desc, alive=False)
+        elif include_stubs or not desc.is_ara_stub:
+            candidate = desc
+
+        if candidate is None:
             continue
 
-        if probe_port:
-            port_status = probe_port_status(desc.port)
-            if port_status != "open":
-                if prune_stale and port_status == "refused":
-                    _safe_unlink(json_path)
-                elif include_stale:
-                    results.append(replace(desc, alive=False))
-                continue
+        uuid_key = candidate.uuid.lower()
+        existing = by_uuid.get(uuid_key)
+        if existing is None or (candidate.alive and not existing.alive):
+            by_uuid[uuid_key] = candidate
 
-        if not include_stubs and desc.is_ara_stub:
-            continue
-
-        results.append(desc)
-
+    results = list(by_uuid.values())
     results.sort(key=lambda item: (item.track_name.lower(), item.uuid))
     return results
 
@@ -294,7 +370,7 @@ def prune_stale_descriptors(
 
 def _probe_candidate_activity(inst: InstanceDescriptor, timeout: float = 1.5) -> str:
     """Classify a live candidate as 'active', 'stub', or 'unknown' via HTTP /state and /notes."""
-    from pitchnet_reaper.client import BridgeError, PitchNetClient
+    from pitchnet_reaper.client import BridgeConnectionError, BridgeError, PitchNetClient
 
     try:
         with PitchNetClient(inst.base_url, timeout=timeout) as client:
@@ -302,46 +378,78 @@ def _probe_candidate_activity(inst: InstanceDescriptor, timeout: float = 1.5) ->
             role = state.get("role")
             has_project = state.get("has_project")
             ara_bound = state.get("ara_bound")
-            raw_ara_roles = state.get("ara_roles")
-            ara_roles = raw_ara_roles if isinstance(raw_ara_roles, list) else None
+            has_editor = state.get("has_editor")
+            strict_ara_roles = _normalize_ara_roles(state.get("ara_roles"), strict=True)
 
-            if role == "ara_playback_stub":
-                return "stub"
-            if (
-                ara_bound is True
-                and ara_roles is not None
-                and "editor_view" not in ara_roles
-                and has_project is not True
+            if type(has_project) is bool and has_project is True:
+                return "active"
+            if is_playback_only_ara_stub(
+                role,
+                ara_bound,
+                strict_ara_roles,
+                has_editor,
+                has_project,
             ):
                 return "stub"
-            if has_project is True:
-                return "active"
-            if has_project is False:
-                if ara_bound is True and ara_roles is not None and "editor_view" in ara_roles:
-                    return "unknown"
-                return "stub"
+            if type(has_project) is bool and has_project is False:
+                return "unknown"
 
-            # Legacy path (servers omitting has_project)
+            # Legacy path (servers omitting has_project or using non-bool values)
             note_count = state.get("note_count")
             if _is_int(note_count) and note_count > 0:
-                return "active"
-            if inst.has_project is True or (inst.note_count is not None and inst.note_count > 0):
                 return "active"
 
             notes = client.get_notes()
             if len(notes) > 0:
                 return "active"
 
-            region_count = state.get("region_count", 0)
-            is_default_empty = (
-                (_is_int(region_count) and region_count == 0)
-                or (state.get("key") == "C" and state.get("scale") == "chromatic")
-            )
-            if is_default_empty:
+            if ara_bound is False:
+                return "unknown"
+            if (
+                ara_bound is True
+                and strict_ara_roles == ("playback",)
+                and has_editor is not True
+            ):
+                return "stub"
+
+            region_count = state.get("region_count")
+            if (
+                _is_int(region_count)
+                and region_count == 0
+                and state.get("key") == "C"
+                and state.get("scale") == "chromatic"
+            ):
                 return "stub"
             return "unknown"
-    except BridgeError:
+    except (BridgeConnectionError, BridgeError, ValueError, TypeError):
         return "unknown"
+
+
+def find_exact_uuid_instance(
+    identifier: str,
+    instances_dir: Path | str | None = None,
+    *,
+    probe_port: bool = True,
+) -> InstanceDescriptor | None:
+    """Locate a single live instance by exact full UUID without probing unrelated stubs."""
+    needle_lower = identifier.strip().lower()
+    if not needle_lower:
+        return None
+    dir_path = get_instances_dir(instances_dir)
+    if not dir_path.is_dir():
+        return None
+    for json_path in sorted(dir_path.glob("*.json")):
+        if json_path.is_symlink() or not json_path.is_file():
+            continue
+        desc = load_descriptor(json_path)
+        if desc is None or not desc.alive:
+            continue
+        if desc.uuid.lower() != needle_lower:
+            continue
+        if probe_port and probe_port_status(desc.port) != "open":
+            continue
+        return desc
+    return None
 
 
 def resolve_instance(
@@ -351,6 +459,7 @@ def resolve_instance(
     instances: list[InstanceDescriptor] | None = None,
     probe_port: bool = True,
     probe_state: bool = True,
+    include_stubs: bool = False,
 ) -> InstanceDescriptor:
     """Resolve a live PitchNet instance by track name (case-insensitive) or UUID prefix."""
     needle = identifier.strip()
@@ -360,20 +469,42 @@ def resolve_instance(
     candidates = (
         [inst for inst in instances if inst.alive]
         if instances is not None
-        else discover_instances(instances_dir, probe_port=probe_port, include_stubs=True)
+        else discover_instances(
+            instances_dir,
+            probe_port=probe_port,
+            include_stubs=include_stubs,
+        )
     )
-    if not candidates:
-        raise InstanceNotFoundError(f"No live PitchNet instances found (looking for {identifier!r})")
-
     needle_lower = needle.lower()
+
+    if not candidates:
+        if instances is None and not include_stubs:
+            exact = find_exact_uuid_instance(
+                needle,
+                instances_dir,
+                probe_port=probe_port,
+            )
+            if exact is not None:
+                return exact
+        raise InstanceNotFoundError(
+            f"No live PitchNet instances found (looking for {identifier!r})"
+        )
 
     # 1. Exact UUID match (always resolves even if the instance is an ARA stub)
     for inst in candidates:
         if inst.uuid.lower() == needle_lower:
             return inst
 
+    eligible = (
+        candidates
+        if include_stubs
+        else [inst for inst in candidates if not inst.is_ara_stub]
+    )
+
     # 2. Case-insensitive track name match
-    track_matches = [inst for inst in candidates if inst.track_name.strip().lower() == needle_lower]
+    track_matches = [
+        inst for inst in eligible if inst.track_name.strip().lower() == needle_lower
+    ]
     if len(track_matches) == 1:
         return track_matches[0]
     if len(track_matches) > 1:
@@ -383,13 +514,15 @@ def resolve_instance(
         pool = non_stubs if non_stubs else track_matches
 
         # Legacy or pre-tagged REAPER ARA2 duplicate stubs share the host DAW PID.
-        if probe_state and len({inst.pid for inst in pool}) == 1:
+        if probe_state and non_stubs and len({inst.pid for inst in pool}) == 1:
             active: list[InstanceDescriptor] = []
             stubs: list[InstanceDescriptor] = []
             for inst in pool:
                 classification = _probe_candidate_activity(inst)
                 if classification == "active":
                     active.append(inst)
+                    if len(active) > 1:
+                        break
                 elif classification == "stub":
                     stubs.append(inst)
             if len(active) == 1 and len(stubs) == len(pool) - 1:
@@ -401,7 +534,9 @@ def resolve_instance(
         )
 
     # 3. UUID prefix match
-    prefix_matches = [inst for inst in candidates if inst.uuid.lower().startswith(needle_lower)]
+    prefix_matches = [
+        inst for inst in eligible if inst.uuid.lower().startswith(needle_lower)
+    ]
     if len(prefix_matches) == 1:
         return prefix_matches[0]
     if len(prefix_matches) > 1:
@@ -409,6 +544,15 @@ def resolve_instance(
         raise InstanceAmbiguousError(
             f"UUID prefix {identifier!r} matches multiple instances: {uuids}"
         )
+
+    if instances is None and not include_stubs:
+        exact = find_exact_uuid_instance(
+            needle,
+            instances_dir,
+            probe_port=probe_port,
+        )
+        if exact is not None:
+            return exact
 
     raise InstanceNotFoundError(f"No live PitchNet instance found matching {identifier!r}")
 

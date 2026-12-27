@@ -267,7 +267,7 @@ def test_cli_disambiguates_live_cpp_bridge_with_stub(tmp_path: Path) -> None:
         default_insts = json.loads(ls_default.output)["instances"]
         assert len([i for i in default_insts if i["track_name"] == "Lead Vox"]) == 1
 
-        # --all reveals the stub too
+        # --all reveals the stub too, and --include-stubs + text table include ROLE/full UUID
         ls_all = runner.invoke(
             main, ["ls", "--all", "--instances-dir", str(instances_dir), "--json"]
         )
@@ -277,12 +277,39 @@ def test_cli_disambiguates_live_cpp_bridge_with_stub(tmp_path: Path) -> None:
         assert len(lead_entries) == 2
         assert {i["role"] for i in lead_entries} == {"primary", "ara_playback_stub"}
 
-        # inspect and harmonize succeed by bare track name without ambiguity error
+        ls_inc_txt = runner.invoke(
+            main, ["ls", "--include-stubs", "--instances-dir", str(instances_dir)]
+        )
+        assert ls_inc_txt.exit_code == 0, ls_inc_txt.output
+        assert "ROLE" in ls_inc_txt.output
+        assert "ara_playback_stub" in ls_inc_txt.output
+        for entry in lead_entries:
+            assert entry["uuid"] in ls_inc_txt.output
+
+        # inspect, harmonize, and tighten succeed by bare track name without ambiguity error
         insp = runner.invoke(
             main, ["inspect", "--track", "Lead Vox", "--instances-dir", str(instances_dir), "--json"]
         )
         assert insp.exit_code == 0, insp.output
         assert len(json.loads(insp.output)["notes"]) == 4
+
+        tight = runner.invoke(
+            main,
+            [
+                "tighten",
+                "--track",
+                "Lead Vox",
+                "--center",
+                "90",
+                "--drift",
+                "50",
+                "--instances-dir",
+                str(instances_dir),
+                "--json",
+            ],
+        )
+        assert tight.exit_code == 0, tight.output
+        assert json.loads(tight.output)["response"]["ok"] is True
 
         harm = runner.invoke(
             main,

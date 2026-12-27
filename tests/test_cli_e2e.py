@@ -225,6 +225,14 @@ def test_client_all_five_endpoints_and_errors() -> None:
         with pytest.raises(BridgeConnectionError):
             bad_client.get_state()
 
+    with pytest.raises(BridgeConnectionError):
+        with PitchNetClient("http://127.0.0.1:notaport", timeout=0.5) as invalid_url_client:
+            invalid_url_client.get_state()
+
+    with PitchNetClient("http://127.0.0.1:1", timeout=0.5) as bad_path_client:
+        with pytest.raises(BridgeConnectionError):
+            bad_path_client._request("GET", "http://[invalid")
+
 
 def test_cli_ls_inspect_harmonize_and_tighten_e2e(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -775,7 +783,7 @@ def test_cli_real_http_legacy_stub_disambiguation(tmp_path: Path, monkeypatch: p
             }
         ],
     )
-    stub_state = MockBridgeState(
+    empty_non_ara_state = MockBridgeState(
         state={
             "track_name": "Lead Vox",
             "key": "C",
@@ -786,12 +794,27 @@ def test_cli_real_http_legacy_stub_disambiguation(tmp_path: Path, monkeypatch: p
         },
         notes=[],
     )
+    legacy_stub_state = MockBridgeState(
+        state={
+            "track_name": "Lead Vox",
+            "key": "C",
+            "scale": "chromatic",
+            "bpm": 120.0,
+            "playhead_sec": 0.0,
+            "region_count": 0,
+        },
+        notes=[],
+    )
 
     instances_dir = tmp_path / "instances"
     instances_dir.mkdir()
     monkeypatch.setenv("PITCHNET_IPC_DIR", str(instances_dir))
 
-    with _MockPitchNetServer(active_state) as active_srv, _MockPitchNetServer(stub_state) as stub_srv:
+    with (
+        _MockPitchNetServer(active_state) as active_srv,
+        _MockPitchNetServer(empty_non_ara_state) as empty_non_ara_srv,
+        _MockPitchNetServer(legacy_stub_state) as stub_srv,
+    ):
         pid = os.getpid()
         (instances_dir / "1111.json").write_text(
             json.dumps(
@@ -806,7 +829,29 @@ def test_cli_real_http_legacy_stub_disambiguation(tmp_path: Path, monkeypatch: p
             ),
             encoding="utf-8",
         )
-        (instances_dir / "2222.json").write_text(
+        p2 = instances_dir / "2222.json"
+        p2.write_text(
+            json.dumps(
+                {
+                    "uuid": "22222222-0000-0000-0000-000000000002",
+                    "pid": pid,
+                    "port": empty_non_ara_srv.port,
+                    "track_name": "Lead Vox",
+                    "format": "VST3",
+                    "sample_rate": 48000.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        runner = CliRunner()
+        # Non-ARA track with region_count=1 and C chromatic must NOT be silently dropped as a stub
+        ambig = runner.invoke(main, ["inspect", "--track", "Lead Vox", "--json"])
+        assert ambig.exit_code == 1
+        assert "Multiple live instances" in json.loads(ambig.stderr)["error"]
+
+        # True empty legacy stub (region_count=0, key=C, scale=chromatic) disambiguates cleanly
+        p2.write_text(
             json.dumps(
                 {
                     "uuid": "22222222-0000-0000-0000-000000000002",
@@ -819,8 +864,6 @@ def test_cli_real_http_legacy_stub_disambiguation(tmp_path: Path, monkeypatch: p
             ),
             encoding="utf-8",
         )
-
-        runner = CliRunner()
         res = runner.invoke(main, ["inspect", "--track", "Lead Vox", "--json"])
         assert res.exit_code == 0, res.output
         data = json.loads(res.output)
@@ -928,8 +971,240 @@ def test_cli_disambiguates_unhydrated_playback_archive_shell_stub(
         )
 
         runner = CliRunner()
+        # ls and ls --json filter out 63faa586 by default
+        ls_default_json = runner.invoke(main, ["ls", "--json"])
+        assert ls_default_json.exit_code == 0, ls_default_json.output
+        assert [i["uuid"] for i in json.loads(ls_default_json.output)["instances"]] == [
+            "9a490e15-1212-434e-8a6b-500550616b66"
+        ]
+        ls_default_txt = runner.invoke(main, ["ls"])
+        assert ls_default_txt.exit_code == 0
+        assert "ROLE" in ls_default_txt.output
+        assert "9a490e15" in ls_default_txt.output
+        assert "63faa586" not in ls_default_txt.output
+
+        # --all and --include-stubs reveal 63faa586 with full UUID in text output
+        ls_all_txt = runner.invoke(main, ["ls", "--all"])
+        assert ls_all_txt.exit_code == 0
+        assert "63faa586-000a-4fc5-8f5e-bd8fffbe54d8" in ls_all_txt.output
+        assert "9a490e15-1212-434e-8a6b-500550616b66" in ls_all_txt.output
+
+        ls_inc_json = runner.invoke(main, ["ls", "--include-stubs", "--json"])
+        assert ls_inc_json.exit_code == 0
+        assert len(json.loads(ls_inc_json.output)["instances"]) == 2
+
+        # inspect, harmonize, and tighten resolve cleanly to primary
         res = runner.invoke(main, ["inspect", "--track", "Harmony High", "--json"])
         assert res.exit_code == 0, res.output
         data = json.loads(res.output)
         assert data["instance"]["port"] == primary_srv.port
         assert data["instance"]["uuid"] == "9a490e15-1212-434e-8a6b-500550616b66"
+
+        harm = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Harmony High",
+                "--dst",
+                "Harmony High",
+                "--interval",
+                "3rd",
+                "--dry-run",
+                "--json",
+            ],
+        )
+        assert harm.exit_code == 0, harm.output
+
+        tight = runner.invoke(
+            main, ["tighten", "--track", "Harmony High", "--dry-run", "--json"]
+        )
+        assert tight.exit_code == 0, tight.output
+
+        # Exact full UUID reaches stub and warns on stderr in text mode
+        stub_insp = runner.invoke(
+            main, ["inspect", "--track", "63faa586-000a-4fc5-8f5e-bd8fffbe54d8"]
+        )
+        assert stub_insp.exit_code == 0
+        assert "ARA playback stub" in stub_insp.stderr
+
+
+def test_cli_validation_bool_null_nan_and_single_resolve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instances_dir = tmp_path / "instances"
+    instances_dir.mkdir()
+    monkeypatch.setenv("PITCHNET_IPC_DIR", str(instances_dir))
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+
+    bad_bool_bridge = MockBridgeState(
+        state={
+            "track_name": "Lead Vox",
+            "key": None,
+            "scale": "major",
+            "bpm": 120.0,
+            "playhead_sec": True,
+            "region_count": 1,
+        },
+        notes=[_make_note(1, 0.2, 0.5, 67)],
+    )
+    null_key_bridge = MockBridgeState(
+        state={
+            "track_name": "Null Key",
+            "key": None,
+            "scale": "major",
+            "bpm": 120.0,
+            "playhead_sec": 0.0,
+            "region_count": 1,
+        },
+        notes=[_make_note(1, 0.2, 0.5, 67)],
+    )
+    empty_key_scale_bridge = MockBridgeState(
+        state={
+            "track_name": "Null Both",
+            "key": None,
+            "scale": None,
+            "bpm": 120.0,
+            "playhead_sec": 0.0,
+            "region_count": 1,
+        },
+        notes=[_make_note(1, 0.2, 0.5, 67)],
+    )
+
+    runner = CliRunner()
+    with (
+        _MockPitchNetServer(bad_bool_bridge) as bad_srv,
+        _MockPitchNetServer(null_key_bridge) as null_key_srv,
+        _MockPitchNetServer(empty_key_scale_bridge) as null_both_srv,
+    ):
+        _write_instance_file(
+            instances_dir,
+            uuid="11111111-0000-0000-0000-000000000001",
+            port=bad_srv.port,
+            track_name="Lead Vox",
+        )
+        _write_instance_file(
+            instances_dir,
+            uuid="22222222-0000-0000-0000-000000000002",
+            port=null_key_srv.port,
+            track_name="Null Key",
+        )
+        _write_instance_file(
+            instances_dir,
+            uuid="33333333-0000-0000-0000-000000000003",
+            port=null_both_srv.port,
+            track_name="Null Both",
+        )
+
+        # Bool playhead_sec rejected in inspect
+        res_bool_ph = runner.invoke(main, ["inspect", "--track", "Lead Vox", "--json"])
+        assert res_bool_ph.exit_code == 1
+        assert "playhead_sec" in json.loads(res_bool_ph.stderr)["error"]
+
+        # Bool note.id and note.midi_note rejected in inspect
+        bad_bool_bridge.state["playhead_sec"] = 0.0
+        bad_bool_bridge.notes[0]["id"] = True
+        res_bool_id = runner.invoke(main, ["inspect", "--track", "Lead Vox", "--json"])
+        assert res_bool_id.exit_code == 1
+        assert "note.id" in json.loads(res_bool_id.stderr)["error"]
+
+        bad_bool_bridge.notes[0]["id"] = 1
+        bad_bool_bridge.notes[0]["midi_note"] = False
+        res_bool_midi = runner.invoke(main, ["inspect", "--track", "Lead Vox", "--json"])
+        assert res_bool_midi.exit_code == 1
+        assert "note.midi_note" in json.loads(res_bool_midi.stderr)["error"]
+
+        # Null key with scale="major" must NOT produce "Invalid note name: 'None'"
+        tight_null = runner.invoke(
+            main, ["tighten", "--track", "Null Key", "--dry-run", "--json"]
+        )
+        assert tight_null.exit_code == 1
+        assert "Invalid note name: 'major'" in json.loads(tight_null.stderr)["error"]
+
+        # Null key with scale="chromatic" resolves cleanly to Chromatic
+        null_key_bridge.state["scale"] = "chromatic"
+        tight_chrom = runner.invoke(
+            main, ["tighten", "--track", "Null Key", "--dry-run", "--json"]
+        )
+        assert tight_chrom.exit_code == 0, tight_chrom.output
+        assert json.loads(tight_chrom.output)["scale"] == "Chromatic"
+
+        # Valid key with null scale resolves cleanly to G major
+        null_key_bridge.state["key"] = "G"
+        null_key_bridge.state["scale"] = None
+        tight_null_scale = runner.invoke(
+            main, ["tighten", "--track", "Null Key", "--dry-run", "--json"]
+        )
+        assert tight_null_scale.exit_code == 0, tight_null_scale.output
+        assert json.loads(tight_null_scale.output)["scale"] == "G major"
+
+        # Null key and null scale gives clean empty-state error
+        tight_both_null = runner.invoke(
+            main, ["tighten", "--track", "Null Both", "--dry-run", "--json"]
+        )
+        assert tight_both_null.exit_code == 1
+        assert "Both key and scale are empty" in json.loads(tight_both_null.stderr)["error"]
+
+        # Non-finite JSON value caught cleanly via allow_nan=False
+        monkeypatch.setattr(
+            PitchNetClient,
+            "get_state",
+            lambda self: {
+                "track_name": "Null Key",
+                "key": "C",
+                "scale": "major",
+                "bpm": float("nan"),
+                "playhead_sec": 0.0,
+                "region_count": 1,
+            },
+        )
+        nan_res = runner.invoke(main, ["inspect", "--track", "Null Key", "--json"])
+        assert nan_res.exit_code == 1
+        assert json.loads(nan_res.stderr)["ok"] is False
+
+    # src == dst in harmonize resolves only once
+    monkeypatch.undo()
+    monkeypatch.setenv("PITCHNET_IPC_DIR", str(instances_dir))
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+    resolve_calls: list[str] = []
+    real_resolve = __import__(
+        "pitchnet_reaper.discovery", fromlist=["resolve_instance"]
+    ).resolve_instance
+
+    def tracked_resolve(ident: str, *args: object, **kwargs: object) -> object:
+        resolve_calls.append(ident)
+        return real_resolve(ident, *args, **kwargs)
+
+    monkeypatch.setattr("pitchnet_reaper.cli.resolve_instance", tracked_resolve)
+    with _MockPitchNetServer(null_key_bridge) as srv:
+        _write_instance_file(
+            instances_dir,
+            uuid="44444444-0000-0000-0000-000000000004",
+            port=srv.port,
+            track_name="Solo Vox",
+        )
+        self_res = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Solo Vox",
+                "--dst",
+                "solo vox",
+                "--interval",
+                "3rd",
+                "--dry-run",
+                "--json",
+            ],
+        )
+        assert self_res.exit_code == 0, self_res.output
+        assert resolve_calls == ["Solo Vox"]
+
+    # ls_cmd catches ValueError cleanly
+    monkeypatch.setattr(
+        "pitchnet_reaper.cli.discover_instances",
+        lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("bad discovery value")),
+    )
+    ls_err = runner.invoke(main, ["ls", "--json"])
+    assert ls_err.exit_code == 1
+    assert "bad discovery value" in json.loads(ls_err.stderr)["error"]

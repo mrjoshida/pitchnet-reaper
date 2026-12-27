@@ -35,12 +35,17 @@ class PitchNetClient:
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
-        self._client = httpx.Client(
-            base_url=self.base_url,
-            timeout=timeout,
-            transport=transport,
-            trust_env=False,
-        )
+        try:
+            self._client = httpx.Client(
+                base_url=self.base_url,
+                timeout=timeout,
+                transport=transport,
+                trust_env=False,
+            )
+        except httpx.InvalidURL as exc:
+            raise BridgeConnectionError(
+                f"Invalid PitchNet bridge URL {self.base_url!r}: {exc}"
+            ) from exc
 
     def __enter__(self) -> PitchNetClient:
         return self
@@ -55,7 +60,7 @@ class PitchNetClient:
     def _request(self, method: str, path: str, json_body: Any = None) -> Any:
         try:
             response = self._client.request(method, path, json=json_body)
-        except httpx.RequestError as exc:
+        except (httpx.RequestError, httpx.InvalidURL) as exc:
             raise BridgeConnectionError(
                 f"Failed to connect to PitchNet bridge at {self.base_url}{path}: {exc}"
             ) from exc
