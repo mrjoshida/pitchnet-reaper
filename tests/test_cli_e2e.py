@@ -747,3 +747,189 @@ def test_cli_edge_cases_cents_gap_chromatic_and_tighten_guards(
         )
         assert empty_dst_res.exit_code == 1
         assert "7-note scale" in json.loads(empty_dst_res.stderr)["error"]
+
+
+def test_cli_real_http_legacy_stub_disambiguation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify real HTTP /state + /notes probing disambiguates a legacy empty stub sharing PID and track_name."""
+    active_state = MockBridgeState(
+        state={
+            "track_name": "Lead Vox",
+            "key": "A#",
+            "scale": "minor",
+            "bpm": 120.0,
+            "playhead_sec": 0.0,
+            "region_count": 1,
+        },
+        notes=[
+            {
+                "id": 1,
+                "start_sec": 0.25,
+                "duration_sec": 0.5,
+                "midi_note": 58,
+                "cents_offset": 0.0,
+                "pitch_drift": 1.0,
+                "vibrato_depth": 1.0,
+                "formant_semitones": 0.0,
+                "gain_db": 0.0,
+                "is_breath_or_sibilant": False,
+            }
+        ],
+    )
+    stub_state = MockBridgeState(
+        state={
+            "track_name": "Lead Vox",
+            "key": "C",
+            "scale": "chromatic",
+            "bpm": 120.0,
+            "playhead_sec": 0.0,
+            "region_count": 1,
+        },
+        notes=[],
+    )
+
+    instances_dir = tmp_path / "instances"
+    instances_dir.mkdir()
+    monkeypatch.setenv("PITCHNET_IPC_DIR", str(instances_dir))
+
+    with _MockPitchNetServer(active_state) as active_srv, _MockPitchNetServer(stub_state) as stub_srv:
+        pid = os.getpid()
+        (instances_dir / "1111.json").write_text(
+            json.dumps(
+                {
+                    "uuid": "11111111-0000-0000-0000-000000000001",
+                    "pid": pid,
+                    "port": active_srv.port,
+                    "track_name": "Lead Vox",
+                    "format": "VST3",
+                    "sample_rate": 48000.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (instances_dir / "2222.json").write_text(
+            json.dumps(
+                {
+                    "uuid": "22222222-0000-0000-0000-000000000002",
+                    "pid": pid,
+                    "port": stub_srv.port,
+                    "track_name": "Lead Vox",
+                    "format": "VST3",
+                    "sample_rate": 48000.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        runner = CliRunner()
+        res = runner.invoke(main, ["inspect", "--track", "Lead Vox", "--json"])
+        assert res.exit_code == 0, res.output
+        data = json.loads(res.output)
+        assert data["instance"]["port"] == active_srv.port
+        assert len(data["notes"]) == 1
+
+
+def test_cli_disambiguates_unhydrated_playback_archive_shell_stub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for REAPER 63faa586: playback-only stub with 30-note shell and has_project=False."""
+    sample_notes = [
+        {
+            "id": i,
+            "start_sec": 0.25 * i,
+            "duration_sec": 0.2,
+            "midi_note": 61,
+            "cents_offset": 0.0,
+            "pitch_drift": 1.0,
+            "vibrato_depth": 1.0,
+            "formant_semitones": 0.0,
+            "gain_db": 0.0,
+            "is_breath_or_sibilant": False,
+        }
+        for i in range(1, 31)
+    ]
+    primary_state = MockBridgeState(
+        state={
+            "track_name": "Harmony High",
+            "key": "A#",
+            "scale": "minor",
+            "bpm": 120.0,
+            "playhead_sec": 12.0,
+            "region_count": 1,
+            "role": "primary",
+            "ara_bound": True,
+            "ara_roles": ["editor_renderer", "editor_view"],
+            "has_editor": True,
+            "has_project": True,
+            "note_count": 30,
+        },
+        notes=sample_notes,
+    )
+    stub_state = MockBridgeState(
+        state={
+            "track_name": "Harmony High",
+            "key": "A#",
+            "scale": "minor",
+            "bpm": 120.0,
+            "playhead_sec": 0.0,
+            "region_count": 1,
+            "role": "primary",
+            "ara_bound": True,
+            "ara_roles": ["playback"],
+            "has_editor": False,
+            "has_project": False,
+            "note_count": 30,
+        },
+        notes=sample_notes,
+    )
+
+    instances_dir = tmp_path / "instances"
+    instances_dir.mkdir()
+    monkeypatch.setenv("PITCHNET_IPC_DIR", str(instances_dir))
+
+    with _MockPitchNetServer(primary_state) as primary_srv, _MockPitchNetServer(stub_state) as stub_srv:
+        pid = os.getpid()
+        (instances_dir / "9a490e15.json").write_text(
+            json.dumps(
+                {
+                    "uuid": "9a490e15-1212-434e-8a6b-500550616b66",
+                    "pid": pid,
+                    "port": primary_srv.port,
+                    "track_name": "Harmony High",
+                    "format": "VST3",
+                    "sample_rate": 44100.0,
+                    "role": "primary",
+                    "ara_bound": True,
+                    "ara_roles": ["editor_renderer", "editor_view"],
+                    "has_editor": True,
+                    "has_project": True,
+                    "note_count": 30,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (instances_dir / "63faa586.json").write_text(
+            json.dumps(
+                {
+                    "uuid": "63faa586-000a-4fc5-8f5e-bd8fffbe54d8",
+                    "pid": pid,
+                    "port": stub_srv.port,
+                    "track_name": "Harmony High",
+                    "format": "VST3",
+                    "sample_rate": 44100.0,
+                    "role": "primary",
+                    "ara_bound": True,
+                    "ara_roles": ["playback"],
+                    "has_editor": False,
+                    "has_project": False,
+                    "note_count": 30,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        runner = CliRunner()
+        res = runner.invoke(main, ["inspect", "--track", "Harmony High", "--json"])
+        assert res.exit_code == 0, res.output
+        data = json.loads(res.output)
+        assert data["instance"]["port"] == primary_srv.port
+        assert data["instance"]["uuid"] == "9a490e15-1212-434e-8a6b-500550616b66"

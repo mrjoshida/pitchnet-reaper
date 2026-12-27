@@ -176,6 +176,14 @@ def main() -> None:
     default=None,
     help="Directory containing PitchNet instance *.json descriptors.",
 )
+@click.option(
+    "--all",
+    "--include-stubs",
+    "include_stubs",
+    is_flag=True,
+    default=False,
+    help="Include secondary empty ARA playback stubs.",
+)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit JSON output.")
 @click.pass_context
 def ls_cmd(
@@ -183,12 +191,13 @@ def ls_cmd(
     rpp_path: Path | None,
     prune_stale: bool,
     instances_dir: Path | None,
+    include_stubs: bool,
     as_json: bool,
 ) -> None:
     """List active PitchNet instances and optional REAPER track matches."""
     try:
         pruned_paths = prune_stale_descriptors(instances_dir) if prune_stale else []
-        instances = discover_instances(instances_dir)
+        instances = discover_instances(instances_dir, include_stubs=include_stubs)
         project = parse_rpp(rpp_path) if rpp_path is not None else None
         matched = match_instances_to_rpp(instances, project)
     except (DiscoveryError, RppParseError, OSError) as exc:
@@ -212,7 +221,7 @@ def ls_cmd(
         click.echo("No live PitchNet instances found.")
         return
 
-    header = f"{'UUID':<10} {'TRACK':<20} {'PORT':<7} {'PID':<8} {'FMT':<6} {'RPP TRACK'}"
+    header = f"{'UUID':<10} {'TRACK':<20} {'PORT':<7} {'PID':<8} {'FMT':<6} {'ROLE':<18} {'RPP TRACK'}"
     click.echo(header)
     click.echo("-" * len(header))
     for item in matched:
@@ -227,6 +236,7 @@ def ls_cmd(
             f"{item['port']:<7} "
             f"{item['pid']:<8} "
             f"{item['format']:<6} "
+            f"{item.get('role', 'primary'):<18} "
             f"{rpp_info}"
         )
 
@@ -426,7 +436,7 @@ def harmonize_cmd(
         if not math.isfinite(max_gap) or max_gap < 0:
             raise ValueError("--max-gap must be a finite number >= 0")
         iv_spec = parse_interval(interval)
-        instances = discover_instances(instances_dir)
+        instances = discover_instances(instances_dir, include_stubs=True)
         src_inst = resolve_instance(src, instances=instances)
         dst_inst = resolve_instance(dst, instances=instances)
         project, guide = _load_optional_context(rpp_path, chords_path)

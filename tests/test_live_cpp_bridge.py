@@ -235,3 +235,86 @@ def test_cli_against_live_cpp_bridge(tmp_path: Path) -> None:
     assert proc.returncode == 0
     # Confirm C++ destructor removed all descriptor files cleanly on shutdown
     assert list(instances_dir.glob("*.json")) == []
+
+
+@pytest.mark.skipif(
+    not CPP_BRIDGE_BIN.is_file(),
+    reason="Compiled C++ HttpControlBridgeTests binary not found",
+)
+def test_cli_disambiguates_live_cpp_bridge_with_stub(tmp_path: Path) -> None:
+    instances_dir = tmp_path / "instances_stub"
+    instances_dir.mkdir()
+
+    proc = subprocess.Popen(
+        [str(CPP_BRIDGE_BIN), "--serve", "--with-stub", str(instances_dir)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        ready_line = proc.stdout.readline().strip()
+        assert ready_line.startswith("READY "), f"Unexpected startup output: {ready_line!r}"
+
+        runner = CliRunner()
+
+        # Default ls hides the secondary ARA playback stub
+        ls_default = runner.invoke(
+            main, ["ls", "--instances-dir", str(instances_dir), "--json"]
+        )
+        assert ls_default.exit_code == 0, ls_default.output
+        default_insts = json.loads(ls_default.output)["instances"]
+        assert len([i for i in default_insts if i["track_name"] == "Lead Vox"]) == 1
+
+        # --all reveals the stub too
+        ls_all = runner.invoke(
+            main, ["ls", "--all", "--instances-dir", str(instances_dir), "--json"]
+        )
+        assert ls_all.exit_code == 0, ls_all.output
+        all_insts = json.loads(ls_all.output)["instances"]
+        lead_entries = [i for i in all_insts if i["track_name"] == "Lead Vox"]
+        assert len(lead_entries) == 2
+        assert {i["role"] for i in lead_entries} == {"primary", "ara_playback_stub"}
+
+        # inspect and harmonize succeed by bare track name without ambiguity error
+        insp = runner.invoke(
+            main, ["inspect", "--track", "Lead Vox", "--instances-dir", str(instances_dir), "--json"]
+        )
+        assert insp.exit_code == 0, insp.output
+        assert len(json.loads(insp.output)["notes"]) == 4
+
+        harm = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Lead Vox",
+                "--dst",
+                "Harmony High",
+                "--interval",
+                "3rd",
+                "--scale",
+                "G major",
+                "--instances-dir",
+                str(instances_dir),
+                "--json",
+            ],
+        )
+        assert harm.exit_code == 0, harm.output
+        assert json.loads(harm.output)["response"]["ok"] is True
+    finally:
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+    assert proc.returncode == 0
+    assert list(instances_dir.glob("*.json")) == []
