@@ -48,6 +48,16 @@ uv run pitchnet-reaper tighten --track "Lead Vox" --center 80 --drift 40
 uv run pitchnet-reaper tighten --track "Lead Vox" --center 85 --drift 50 --note-ids 1,2,3 --scale "G major"
 ```
 
+### Trigger targeted capture or region re-analysis
+
+Sends `POST /capture/regions` with sample bounds converted from seconds (using the instance's descriptor sample rate or `--sample-rate`, which also overrides the sample rate used for display in sample mode) or explicit sample positions.
+
+```bash
+uv run pitchnet-reaper capture --track "Non-ARA Capture" --start-sec 0.5 --end-sec 2.0
+uv run pitchnet-reaper capture --track "Non-ARA Capture" --start-sample 48000 --end-sample 96000 --json
+uv run pitchnet-reaper capture --track "Non-ARA Capture" --start-sec 1.0 --end-sec 2.5 --dry-run
+```
+
 ## Running Tests
 
 ```bash
