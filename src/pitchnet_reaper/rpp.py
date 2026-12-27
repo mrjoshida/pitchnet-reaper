@@ -97,7 +97,10 @@ class RppProject:
         return [m for m in self.markers if m.is_chord]
 
     def _sorted_tempo_points(self) -> list[TempoPoint]:
-        return sorted(self.tempo_points, key=lambda p: p.pos_sec)
+        pts = self.tempo_points
+        if len(pts) <= 1 or all(pts[i].pos_sec <= pts[i + 1].pos_sec for i in range(len(pts) - 1)):
+            return pts
+        return sorted(pts, key=lambda p: p.pos_sec)
 
     def bpm_at(self, sec: float) -> float:
         """Return the project BPM at a given timeline timestamp in seconds."""
@@ -480,7 +483,9 @@ def parse_rpp_text(content: str) -> RppProject:
         if len(chunk_stack) == 1 and chunk_stack[0] == "REAPER_PROJECT":
             if key_upper == "TEMPO" and len(tokens) >= 2:
                 try:
-                    project.tempo = float(tokens[1])
+                    tempo_val = float(tokens[1])
+                    if math.isfinite(tempo_val) and tempo_val > 0:
+                        project.tempo = tempo_val
                     if len(tokens) >= 4:
                         project.time_sig_num = int(tokens[2])
                         project.time_sig_den = int(tokens[3])
@@ -492,6 +497,8 @@ def parse_rpp_text(content: str) -> RppProject:
                     pos_sec = float(tokens[2])
                     name = tokens[3]
                 except ValueError:
+                    continue
+                if not math.isfinite(pos_sec):
                     continue
                 flags = 0
                 if len(tokens) >= 5:
@@ -549,12 +556,16 @@ def parse_rpp_text(content: str) -> RppProject:
         if current_item is not None and chunk_stack[-1] == "ITEM":
             if key_upper == "POSITION" and len(tokens) >= 2:
                 try:
-                    current_item.position_sec = float(tokens[1])
+                    pos_val = float(tokens[1])
+                    if math.isfinite(pos_val):
+                        current_item.position_sec = pos_val
                 except ValueError:
                     pass
             elif key_upper == "LENGTH" and len(tokens) >= 2:
                 try:
-                    current_item.length_sec = float(tokens[1])
+                    len_val = float(tokens[1])
+                    if math.isfinite(len_val) and len_val >= 0:
+                        current_item.length_sec = len_val
                 except ValueError:
                     pass
             elif key_upper == "LOOP" and len(tokens) >= 2:
@@ -570,12 +581,16 @@ def parse_rpp_text(content: str) -> RppProject:
                     current_item.selected_take_idx = current_item.current_take_idx
             elif key_upper == "SOFFS" and len(tokens) >= 2:
                 try:
-                    current_item.takes[current_item.current_take_idx].soffs_sec = float(tokens[1])
+                    soffs_val = float(tokens[1])
+                    if math.isfinite(soffs_val):
+                        current_item.takes[current_item.current_take_idx].soffs_sec = soffs_val
                 except ValueError:
                     pass
             elif key_upper == "PLAYRATE" and len(tokens) >= 2:
                 try:
-                    current_item.takes[current_item.current_take_idx].playrate = float(tokens[1])
+                    rate_val = float(tokens[1])
+                    if math.isfinite(rate_val) and rate_val > 0:
+                        current_item.takes[current_item.current_take_idx].playrate = rate_val
                 except ValueError:
                     pass
             continue
@@ -676,9 +691,9 @@ def load_chords_json(path: Path | str) -> ChordGuide:
         raw_chords = data.get("chords", [])
         raw_notes = data.get("guide_notes", [])
         if "scale" in data and data["scale"] is not None:
-            if not isinstance(data["scale"], str):
-                raise RppParseError(f"'scale' field must be a string in {file_path}")
-            guide.scale = data["scale"]
+            if not isinstance(data["scale"], str) or not data["scale"].strip():
+                raise RppParseError(f"'scale' field must be a non-empty string in {file_path}")
+            guide.scale = data["scale"].strip()
         if "bpm" in data and data["bpm"] is not None:
             bpm_raw = data["bpm"]
             if (

@@ -56,7 +56,7 @@ def test_cli_against_live_cpp_bridge(tmp_path: Path) -> None:
         assert ls_res.exit_code == 0, ls_res.output
         ls_data = json.loads(ls_res.output)
         tracks = {inst["track_name"] for inst in ls_data["instances"]}
-        assert tracks == {"Lead Vox", "Harmony High", "Breath Only", "Chromatic Track"}
+        assert tracks == {"Lead Vox", "Harmony High", "Breath Only", "Pentatonic Track"}
 
         # 2. pitchnet-reaper inspect reads live state + notes from C++ bridge
         insp_res = runner.invoke(
@@ -126,14 +126,14 @@ def test_cli_against_live_cpp_bridge(tmp_path: Path) -> None:
         assert chrom_res.exit_code == 1
         assert "7-note scale" in json.loads(chrom_res.stderr)["error"]
 
-        chrom_state_res = runner.invoke(
+        pent_state_res = runner.invoke(
             main,
             [
                 "harmonize",
                 "--src",
-                "Chromatic Track",
+                "Pentatonic Track",
                 "--dst",
-                "Chromatic Track",
+                "Pentatonic Track",
                 "--interval",
                 "3rd",
                 "--instances-dir",
@@ -141,8 +141,8 @@ def test_cli_against_live_cpp_bridge(tmp_path: Path) -> None:
                 "--json",
             ],
         )
-        assert chrom_state_res.exit_code == 1
-        assert "7-note scale" in json.loads(chrom_state_res.stderr)["error"]
+        assert pent_state_res.exit_code == 1
+        assert "7-note scale" in json.loads(pent_state_res.stderr)["error"]
 
         # 3c. pitchnet-reaper tighten on an all-breath track MUST skip POST /notes/quantize
         breath_tight = runner.invoke(
@@ -221,9 +221,16 @@ def test_cli_against_live_cpp_bridge(tmp_path: Path) -> None:
             assert abs(note["pitch_drift"] - 0.4) < 0.02
     finally:
         if proc.stdin is not None:
-            proc.stdin.write("\n")
-            proc.stdin.flush()
-        proc.wait(timeout=10)
+            try:
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
     assert proc.returncode == 0
     # Confirm C++ destructor removed all descriptor files cleanly on shutdown

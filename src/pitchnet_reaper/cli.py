@@ -118,8 +118,8 @@ def _align_source_note(
 
         overlap = min(src_end, dst_end) - max(src_start, dst_start)
         if overlap > 0:
-            if overlap > best_overlap or (
-                abs(overlap - best_overlap) < 1e-9 and dist < best_overlap_dist
+            if overlap > best_overlap + 1e-9 or (
+                abs(overlap - best_overlap) <= 1e-9 and dist < best_overlap_dist
             ):
                 best_overlap = overlap
                 best_overlap_dist = dist
@@ -128,7 +128,7 @@ def _align_source_note(
 
         gap = max(src_start - dst_end, dst_start - src_end, 0.0)
         if gap <= max_gap_sec and (
-            gap < best_gap or (abs(gap - best_gap) < 1e-9 and dist < best_gap_dist)
+            gap < best_gap - 1e-9 or (abs(gap - best_gap) <= 1e-9 and dist < best_gap_dist)
         ):
             best_gap = gap
             best_gap_dist = dist
@@ -272,13 +272,29 @@ def inspect_cmd(
             state = client.get_state()
             notes = client.get_notes()
 
+        if not isinstance(state, dict):
+            raise BridgeError("GET /state returned a non-object payload")
+        raw_playhead = state.get("playhead_sec", 0.0)
+        playhead_sec = float(0.0 if raw_playhead is None else raw_playhead)
+
         enriched_notes: list[dict[str, Any]] = []
         for note in notes:
+            if not isinstance(note, dict):
+                raise BridgeError("GET /notes contained a non-object note entry")
             mid_sec = _note_midpoint(note)
             chord_obj = _active_chord_at(mid_sec, project, guide)
             guide_notes = _guide_notes_at(mid_sec, project, guide)
+            note_id = int(note["id"])
+            start_sec = float(note["start_sec"])
+            duration_sec = float(note["duration_sec"])
+            cents_offset = float(note.get("cents_offset", 0.0))
             midi_val = int(note["midi_note"])
             enriched = dict(note)
+            enriched["id"] = note_id
+            enriched["start_sec"] = start_sec
+            enriched["duration_sec"] = duration_sec
+            enriched["cents_offset"] = cents_offset
+            enriched["midi_note"] = midi_val
             enriched["note_name"] = midi_to_note_name(midi_val)
             enriched["chord"] = chord_obj.symbol if chord_obj is not None else None
             enriched["guide_notes"] = [
@@ -292,7 +308,16 @@ def inspect_cmd(
                 for gn in guide_notes
             ]
             enriched_notes.append(enriched)
-    except (DiscoveryError, RppParseError, BridgeError, KeyError, TypeError, ValueError) as exc:
+    except (
+        DiscoveryError,
+        RppParseError,
+        BridgeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        AttributeError,
+        OSError,
+    ) as exc:
         _fail(ctx, exc, as_json)
         return
 
@@ -310,7 +335,7 @@ def inspect_cmd(
         f"Track: {state.get('track_name', inst.track_name)} | "
         f"Key: {state.get('key', '')} {state.get('scale', '')} | "
         f"BPM: {state.get('bpm', '')} | "
-        f"Playhead: {state.get('playhead_sec', 0.0):.3f}s | "
+        f"Playhead: {playhead_sec:.3f}s | "
         f"Regions: {state.get('region_count', 0)}"
     )
     if not enriched_notes:
@@ -410,14 +435,22 @@ def harmonize_cmd(
             src_state = src_client.get_state()
             src_notes = src_client.get_notes()
 
-        scale_obj = (
-            parse_scale(scale_spec)
-            if scale_spec is not None
-            else parse_scale_from_state(
+        if scale_spec is not None:
+            scale_obj = parse_scale(scale_spec)
+        elif guide is not None and guide.scale is not None:
+            scale_obj = parse_scale(guide.scale)
+        else:
+            scale_obj = parse_scale_from_state(
                 str(src_state.get("key", "")),
                 str(src_state.get("scale", "")),
             )
-        )
+
+        if iv_spec.semitones is None and iv_spec.steps != 0 and len(scale_obj.pitch_classes) != 7:
+            raise ValueError(
+                f"Diatonic interval {iv_spec.raw!r} requires a 7-note scale, got "
+                f"{len(scale_obj.pitch_classes)}-note scale {scale_obj.name!r}. Pass a 7-note --scale "
+                "(e.g. 'G major') or a fixed semitone interval (e.g. '+4st' or 'M3')."
+            )
 
         same_instance = src_inst.uuid == dst_inst.uuid
         if same_instance:
@@ -490,7 +523,16 @@ def harmonize_cmd(
         if not dry_run and ops:
             with PitchNetClient(dst_inst.base_url) as dst_client:
                 api_response = dst_client.edit_notes(ops)
-    except (DiscoveryError, RppParseError, BridgeError, ValueError, KeyError, TypeError) as exc:
+    except (
+        DiscoveryError,
+        RppParseError,
+        BridgeError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        OSError,
+    ) as exc:
         _fail(ctx, exc, as_json)
         return
 
@@ -622,7 +664,15 @@ def tighten_cmd(
                     drift_pct=drift,
                 )
             )
-    except (DiscoveryError, BridgeError, ValueError, KeyError, TypeError) as exc:
+    except (
+        DiscoveryError,
+        BridgeError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        OSError,
+    ) as exc:
         _fail(ctx, exc, as_json)
         return
 

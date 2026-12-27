@@ -386,3 +386,36 @@ def test_parse_rpp_regions_and_chord_at() -> None:
     assert project.chord_at(2.5).chord.symbol == "Em7"
     # After Em7 region ends at 4.0, falls back to marker G (Chorus region is non-chord)
     assert project.chord_at(4.5).chord.symbol == "G"
+
+
+def test_parse_rpp_non_finite_floats_and_empty_chords_scale(tmp_path: Path) -> None:
+    rpp_text = """<REAPER_PROJECT 0.1 "7.22"
+  TEMPO nan 4 4
+  MARKER 1 nan "G" 0
+  MARKER 2 0.0 "C" 0
+  <TRACK
+    NAME "Safe"
+    <ITEM
+      POSITION inf
+      LENGTH inf
+      LOOP 1
+      SOFFS nan
+      PLAYRATE nan
+      <SOURCE MIDI
+        HASDATA 1 960 QN
+        E 0 90 3C 80
+        E 960 80 3C 00
+        E 960 b0 7b 00
+      >
+    >
+  >
+>
+"""
+    project = parse_rpp_text(rpp_text)
+    assert project.tempo == pytest.approx(120.0)
+    assert [m.name for m in project.markers] == ["C"]
+
+    empty_scale = tmp_path / "empty_scale.json"
+    empty_scale.write_text(json.dumps({"scale": "   ", "chords": []}), encoding="utf-8")
+    with pytest.raises(RppParseError, match="non-empty string"):
+        load_chords_json(empty_scale)

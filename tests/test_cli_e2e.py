@@ -681,3 +681,69 @@ def test_cli_edge_cases_cents_gap_chromatic_and_tighten_guards(
         assert insp_err.exit_code == 1
         insp_payload = json.loads(insp_err.stderr)
         assert insp_payload["ok"] is False
+
+        # 7. harmonize honors 'scale' from --chords JSON when /state is chromatic and --scale is omitted
+        scaled_chords = tmp_path / "scaled_chords.json"
+        scaled_chords.write_text(
+            json.dumps({"scale": "G major", "chords": [{"time_sec": 0.0, "chord": "G"}]}),
+            encoding="utf-8",
+        )
+        sidecar_res = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Lead Vox",
+                "--dst",
+                "Harmony High",
+                "--interval",
+                "3rd",
+                "--chords",
+                str(scaled_chords),
+                "--dry-run",
+                "--json",
+            ],
+        )
+        assert sidecar_res.exit_code == 0, sidecar_res.output
+        assert json.loads(sidecar_res.output)["scale"] == "G major"
+
+        # 8. --scale overrides guide.scale
+        override_res = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Lead Vox",
+                "--dst",
+                "Harmony High",
+                "--interval",
+                "3rd",
+                "--chords",
+                str(scaled_chords),
+                "--scale",
+                "C major",
+                "--dry-run",
+                "--json",
+            ],
+        )
+        assert override_res.exit_code == 0, override_res.output
+        assert json.loads(override_res.output)["scale"] == "C major"
+
+        # 9. harmonize eagerly rejects non-heptatonic scale even when dst has only breath notes
+        empty_dst_res = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Lead Vox",
+                "--dst",
+                "Breath Only",
+                "--interval",
+                "3rd",
+                "--scale",
+                "chromatic",
+                "--json",
+            ],
+        )
+        assert empty_dst_res.exit_code == 1
+        assert "7-note scale" in json.loads(empty_dst_res.stderr)["error"]

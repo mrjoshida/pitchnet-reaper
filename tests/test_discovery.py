@@ -19,6 +19,7 @@ from pitchnet_reaper.discovery import (
     is_port_reachable,
     load_descriptor,
     match_instances_to_rpp,
+    probe_port_status,
     prune_stale_descriptors,
     resolve_instance,
 )
@@ -330,3 +331,4 @@ def test_match_instances_to_rpp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert by_name["Lead Vox"]["rpp_track_index"] == 2
     assert by_name["Lead Vox"]["rpp_track_name"] == "lead vox"
     assert by_name["Unmatched Track"]["rpp_track_index"] is None
+    assert probe_port_status(True) == "refused"

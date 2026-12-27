@@ -364,13 +364,21 @@ def parse_interval(spec: str) -> IntervalSpec:
     cleaned = re.sub(r"\s+", " ", raw).strip()
 
     direction = 1
+    has_trailing_dir = False
     lowered_cleaned = cleaned.lower()
     if lowered_cleaned.endswith(" below") or lowered_cleaned.endswith(" down"):
         direction = -1
+        has_trailing_dir = True
         cleaned = re.sub(r"\s+(?:below|down)$", "", cleaned, flags=re.IGNORECASE).strip()
     elif lowered_cleaned.endswith(" above") or lowered_cleaned.endswith(" up"):
         direction = 1
+        has_trailing_dir = True
         cleaned = re.sub(r"\s+(?:above|up)$", "", cleaned, flags=re.IGNORECASE).strip()
+
+    if has_trailing_dir and (cleaned.startswith("+") or cleaned.startswith("-")):
+        raise ValueError(
+            f"Cannot combine leading sign with trailing direction word in interval {raw!r}"
+        )
 
     # Check explicit badge intervals like M3, m3, P5, P8, -m3, +M3 (including 'M3 below')
     badge_match = re.match(r"^([+-])?(P1|m2|M2|m3|M3|P4|TT|A4|d5|P5|m6|M6|m7|M7|P8)$", cleaned)
@@ -613,7 +621,8 @@ def compute_harmony_shift(
             reason=f"fixed {semitones:+d}st",
         )
 
-    assert iv_spec.steps != 0 or iv_spec.steps == 0
+    if iv_spec.steps is None:
+        raise ValueError(f"Invalid interval specification: {iv_spec.raw!r}")
     if iv_spec.steps != 0 and len(scale_obj.pitch_classes) != 7:
         raise ValueError(
             f"Diatonic interval {iv_spec.raw!r} requires a 7-note scale, got "

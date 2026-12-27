@@ -88,9 +88,17 @@ def is_pid_alive(pid: int) -> bool:
     return True
 
 
+def _safe_unlink(path: Path) -> bool:
+    try:
+        path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
 def probe_port_status(port: int, timeout: float = 0.15) -> str:
     """Probe localhost TCP port: returns 'open', 'refused', or 'transient'."""
-    if not (1 <= port <= 65535):
+    if not _is_int(port) or not (1 <= port <= 65535):
         return "refused"
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=timeout):
@@ -180,12 +188,12 @@ def discover_instances(
         desc = load_descriptor(json_path)
         if desc is None:
             if prune_stale:
-                json_path.unlink(missing_ok=True)
+                _safe_unlink(json_path)
             continue
 
         if not desc.alive:
             if prune_stale:
-                json_path.unlink(missing_ok=True)
+                _safe_unlink(json_path)
             elif include_stale:
                 results.append(replace(desc, alive=False))
             continue
@@ -194,7 +202,7 @@ def discover_instances(
             port_status = probe_port_status(desc.port)
             if port_status != "open":
                 if prune_stale and port_status == "refused":
-                    json_path.unlink(missing_ok=True)
+                    _safe_unlink(json_path)
                 elif include_stale:
                     results.append(replace(desc, alive=False))
                 continue
@@ -221,17 +229,17 @@ def prune_stale_descriptors(
             continue
         desc = load_descriptor(json_path)
         if desc is None:
-            json_path.unlink(missing_ok=True)
-            removed.append(json_path)
+            if _safe_unlink(json_path):
+                removed.append(json_path)
             continue
         if not desc.alive:
-            json_path.unlink(missing_ok=True)
-            removed.append(json_path)
+            if _safe_unlink(json_path):
+                removed.append(json_path)
             continue
         # Only prune a live-PID descriptor when the port definitively refuses connections.
         if probe_port and probe_port_status(desc.port) == "refused":
-            json_path.unlink(missing_ok=True)
-            removed.append(json_path)
+            if _safe_unlink(json_path):
+                removed.append(json_path)
     return removed
 
 

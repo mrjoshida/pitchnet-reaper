@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from pitchnet_reaper.theory import (
+    IntervalSpec,
     compute_harmony_shift,
     interval_badge,
     midi_to_note_name,
@@ -197,3 +198,13 @@ def test_non_heptatonic_scale_and_chromatic_source_third_guards() -> None:
     assert isinstance(res_db13.target_midi, int)
     res_fs13 = compute_harmony_shift(60, "3rd", "C major", chord="F#13")
     assert isinstance(res_fs13.target_midi, int)
+
+    # Double-negative / conflicting leading sign + trailing direction word rejected
+    with pytest.raises(ValueError, match="Cannot combine leading sign"):
+        parse_interval("-M3 below")
+    with pytest.raises(ValueError, match="Cannot combine leading sign"):
+        parse_interval("-3rd below")
+
+    # Malformed IntervalSpec raises ValueError instead of passing tautological assert
+    with pytest.raises(ValueError, match="Invalid interval"):
+        compute_harmony_shift(60, IntervalSpec(steps=None, semitones=None, raw="bad"), "C major")
