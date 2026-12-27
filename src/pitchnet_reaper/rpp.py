@@ -371,9 +371,12 @@ def _finalize_midi_item(item: _MidiItemState, track: RppTrack, project: RppProje
         return
 
     def _tick_to_sec(tick: int) -> float:
-        raw_qn = tick / ppq
-        timeline_qn = item_start_qn + (raw_qn - soffs_qn) / playrate
-        return project.qn_to_sec(timeline_qn)
+        try:
+            raw_qn = tick / ppq
+            timeline_qn = item_start_qn + (raw_qn - soffs_qn) / playrate
+            return project.qn_to_sec(timeline_qn)
+        except OverflowError:
+            return float("nan")
 
     if item.loop and item_end_sec is not None and take.source_length_ticks > 0:
         loop_iterations = 10000
@@ -381,14 +384,20 @@ def _finalize_midi_item(item: _MidiItemState, track: RppTrack, project: RppProje
         loop_iterations = 1
 
     for k in range(loop_iterations):
-        loop_offset_ticks = k * take.source_length_ticks
+        try:
+            loop_offset_ticks = k * take.source_length_ticks
+        except OverflowError:
+            break
         if k > 0 and item_end_sec is not None:
             loop_start_sec = _tick_to_sec(loop_offset_ticks)
             if not math.isfinite(loop_start_sec) or loop_start_sec >= item_end_sec - 1e-9:
                 break
         for pitch, vel, channel, start_tick, end_tick in take.raw_notes_ticks:
-            start_sec = _tick_to_sec(start_tick + loop_offset_ticks)
-            end_sec = _tick_to_sec(end_tick + loop_offset_ticks)
+            try:
+                start_sec = _tick_to_sec(start_tick + loop_offset_ticks)
+                end_sec = _tick_to_sec(end_tick + loop_offset_ticks)
+            except OverflowError:
+                continue
             if not (math.isfinite(start_sec) and math.isfinite(end_sec)) or end_sec <= start_sec:
                 continue
             if item_end_sec is not None:
@@ -785,7 +794,12 @@ def load_chords_json(path: Path | str) -> ChordGuide:
             raise RppParseError(
                 f"Invalid guide_notes entry in {file_path}: {note_item!r}"
             ) from exc
-        if not math.isfinite(start_sec) or not math.isfinite(dur_sec) or dur_sec < 0:
+        if (
+            not math.isfinite(start_sec)
+            or not math.isfinite(dur_sec)
+            or not math.isfinite(start_sec + dur_sec)
+            or dur_sec < 0
+        ):
             raise RppParseError(
                 f"Non-finite or negative timing in guide_notes entry in {file_path}: {note_item!r}"
             )

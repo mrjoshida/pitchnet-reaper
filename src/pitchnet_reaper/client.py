@@ -59,6 +59,7 @@ class PitchNetClient:
                 timeout=timeout,
                 transport=transport,
                 trust_env=False,
+                headers={"Accept-Encoding": "identity"},
             )
         except httpx.InvalidURL as exc:
             raise BridgeConnectionError(
@@ -95,6 +96,12 @@ class PitchNetClient:
                 headers=headers,
             ) as response:
                 status_code = response.status_code
+                content_encoding = response.headers.get("Content-Encoding", "").strip().lower()
+                if content_encoding and content_encoding != "identity":
+                    raise BridgeApiError(
+                        f"PitchNet bridge {method} {path} returned unsupported Content-Encoding {content_encoding!r}",
+                        status_code=status_code,
+                    )
                 if not (200 <= status_code < 300):
                     err_chunks: list[bytes] = []
                     err_len = 0

@@ -10,7 +10,7 @@ from typing import Any
 
 import click
 
-from pitchnet_reaper.client import BridgeError, PitchNetClient
+from pitchnet_reaper.client import BridgeApiError, BridgeError, PitchNetClient
 from pitchnet_reaper.discovery import (
     DiscoveryError,
     InstanceDescriptor,
@@ -71,6 +71,40 @@ def _require_float(value: Any, field: str) -> float:
     if not math.isfinite(val):
         raise ValueError(f"Non-finite number for {field}")
     return val
+
+
+def _optional_str(value: Any, field: str) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"Expected string or null for {field}, got {type(value).__name__}")
+    return value
+
+
+def _is_breath_flag(note: dict[str, Any]) -> bool:
+    if "is_breath_or_sibilant" not in note or note["is_breath_or_sibilant"] is None:
+        return False
+    val = note["is_breath_or_sibilant"]
+    if type(val) is not bool:
+        raise ValueError(
+            f"Expected boolean for note.is_breath_or_sibilant, got {type(val).__name__}"
+        )
+    return val
+
+
+def _resolve_instances_dir_opt(ctx: click.Context, raw: str | None) -> Path | None:
+    if raw is None:
+        return None
+    source = ctx.get_parameter_source("instances_dir")
+    cleaned = raw.strip()
+    if not cleaned:
+        if source == click.core.ParameterSource.COMMANDLINE:
+            raise ValueError("--instances-dir cannot be empty")
+        return None
+    path = Path(raw)
+    if path.exists() and not path.is_dir():
+        raise ValueError(f"--instances-dir must be a directory: {path}")
+    return path
 
 
 def _warn_if_stub(inst: InstanceDescriptor, as_json: bool, role_label: str = "target") -> None:
@@ -228,7 +262,7 @@ def main() -> None:
 @click.option(
     "--instances-dir",
     envvar="PITCHNET_IPC_DIR",
-    type=click.Path(file_okay=False, path_type=Path),
+    type=str,
     default=None,
     help="Directory containing PitchNet instance *.json descriptors.",
 )
@@ -246,15 +280,16 @@ def ls_cmd(
     ctx: click.Context,
     rpp_path: Path | None,
     prune_stale: bool,
-    instances_dir: Path | None,
+    instances_dir: str | None,
     include_stubs: bool,
     as_json: bool,
 ) -> None:
     """List active PitchNet instances and optional REAPER track matches."""
     try:
+        resolved_dir = _resolve_instances_dir_opt(ctx, instances_dir)
         pruned_paths: list[Path] = []
         instances = discover_instances(
-            instances_dir,
+            resolved_dir,
             include_stubs=include_stubs,
             prune_stale=prune_stale,
             pruned_out=pruned_paths if prune_stale else None,
@@ -327,7 +362,7 @@ def ls_cmd(
 @click.option(
     "--instances-dir",
     envvar="PITCHNET_IPC_DIR",
-    type=click.Path(file_okay=False, path_type=Path),
+    type=str,
     default=None,
     help="Directory containing PitchNet instance *.json descriptors.",
 )
@@ -338,12 +373,13 @@ def inspect_cmd(
     track: str,
     rpp_path: Path | None,
     chords_path: Path | None,
-    instances_dir: Path | None,
+    instances_dir: str | None,
     as_json: bool,
 ) -> None:
     """Inspect active PitchNet note blobs alongside REAPER chords and MIDI guides."""
     try:
-        inst = resolve_instance(track, instances_dir)
+        resolved_dir = _resolve_instances_dir_opt(ctx, instances_dir)
+        inst = resolve_instance(track, resolved_dir)
         _warn_if_stub(inst, as_json, "target")
         project, guide = _load_optional_context(rpp_path, chords_path)
         with PitchNetClient(inst.base_url) as client:
@@ -374,6 +410,7 @@ def inspect_cmd(
             enriched["cents_offset"] = cents_offset
             enriched["midi_note"] = midi_val
             enriched["note_name"] = midi_to_note_name(midi_val)
+            enriched["is_breath_or_sibilant"] = _is_breath_flag(note)
             enriched["chord"] = chord_obj.symbol if chord_obj is not None else None
             enriched["guide_notes"] = [
                 {
@@ -411,8 +448,8 @@ def inspect_cmd(
         return
 
     click.echo(
-        f"Track: {state.get('track_name') or inst.track_name} | "
-        f"Key: {state.get('key') or ''} {state.get('scale') or ''} | "
+        f"Track: {_optional_str(state.get('track_name'), 'state.track_name') or inst.track_name} | "
+        f"Key: {_optional_str(state.get('key'), 'state.key')} {_optional_str(state.get('scale'), 'state.scale')} | "
         f"BPM: {state.get('bpm') or ''} | "
         f"Playhead: {playhead_sec:.3f}s | "
         f"Regions: {state.get('region_count', 0)}"
@@ -480,7 +517,7 @@ def inspect_cmd(
 @click.option(
     "--instances-dir",
     envvar="PITCHNET_IPC_DIR",
-    type=click.Path(file_okay=False, path_type=Path),
+    type=str,
     default=None,
     help="Directory containing PitchNet instance *.json descriptors.",
 )
@@ -497,22 +534,23 @@ def harmonize_cmd(
     max_gap: float,
     preserve_src_cents: bool,
     dry_run: bool,
-    instances_dir: Path | None,
+    instances_dir: str | None,
     as_json: bool,
 ) -> None:
     """Compute diatonic/chord-aware harmonies from source to destination track."""
     try:
         if not math.isfinite(max_gap) or max_gap < 0:
             raise ValueError("--max-gap must be a finite number >= 0")
+        resolved_dir = _resolve_instances_dir_opt(ctx, instances_dir)
         iv_spec = parse_interval(interval)
-        instances = discover_instances(instances_dir, include_stubs=False)
-        src_inst = _resolve_cli_instance(src, instances_dir, instances=instances)
+        instances = discover_instances(resolved_dir, include_stubs=False)
+        src_inst = _resolve_cli_instance(src, resolved_dir, instances=instances)
         if src.strip().lower() == dst.strip().lower():
             dst_inst = src_inst
         else:
-            dst_inst = _resolve_cli_instance(dst, instances_dir, instances=instances)
+            dst_inst = _resolve_cli_instance(dst, resolved_dir, instances=instances)
         _warn_if_stub(src_inst, as_json, "source")
-        if dst_inst.uuid != src_inst.uuid:
+        if dst_inst.uuid.lower() != src_inst.uuid.lower():
             _warn_if_stub(dst_inst, as_json, "destination")
         project, guide = _load_optional_context(rpp_path, chords_path)
 
@@ -526,8 +564,8 @@ def harmonize_cmd(
             scale_obj = parse_scale(guide.scale)
         else:
             scale_obj = parse_scale_from_state(
-                str(src_state.get("key") or ""),
-                str(src_state.get("scale") or ""),
+                _optional_str(src_state.get("key"), "state.key"),
+                _optional_str(src_state.get("scale"), "state.scale"),
             )
 
         if iv_spec.semitones is None and iv_spec.steps != 0 and len(scale_obj.pitch_classes) != 7:
@@ -549,7 +587,7 @@ def harmonize_cmd(
         if not isinstance(dst_notes, list) or not all(isinstance(n, dict) for n in dst_notes):
             raise BridgeError("GET /notes contained a non-object destination note entry")
 
-        voiced_src = [n for n in src_notes if not n.get("is_breath_or_sibilant", False)]
+        voiced_src = [n for n in src_notes if not _is_breath_flag(n)]
         for src_note in voiced_src:
             _validate_note_timing(src_note, "src_note")
         planned: list[dict[str, Any]] = []
@@ -557,7 +595,7 @@ def harmonize_cmd(
         grouped_ids: dict[float, list[int]] = defaultdict(list)
 
         for dst_note in dst_notes:
-            if dst_note.get("is_breath_or_sibilant", False):
+            if _is_breath_flag(dst_note):
                 continue
 
             note_id = _require_int(dst_note["id"], "note.id")
@@ -617,6 +655,10 @@ def harmonize_cmd(
         if not dry_run and ops:
             with PitchNetClient(dst_inst.base_url) as dst_client:
                 api_response = dst_client.edit_notes(ops)
+            if api_response.get("ok") is False:
+                raise BridgeApiError(
+                    str(api_response.get("error") or "PitchNet bridge POST /notes/edit returned ok=false")
+                )
     except (
         DiscoveryError,
         RppParseError,
@@ -698,7 +740,7 @@ def harmonize_cmd(
 @click.option(
     "--instances-dir",
     envvar="PITCHNET_IPC_DIR",
-    type=click.Path(file_okay=False, path_type=Path),
+    type=str,
     default=None,
     help="Directory containing PitchNet instance *.json descriptors.",
 )
@@ -712,16 +754,17 @@ def tighten_cmd(
     scale_spec: str | None,
     note_ids_raw: str | None,
     dry_run: bool,
-    instances_dir: Path | None,
+    instances_dir: str | None,
     as_json: bool,
 ) -> None:
     """Batch-quantize pitch center and drift on a PitchNet instance."""
     try:
         if not math.isfinite(center) or not math.isfinite(drift):
             raise ValueError("--center and --drift must be finite numbers in 0..100")
-        inst = resolve_instance(track, instances_dir)
-        _warn_if_stub(inst, as_json, "target")
+        resolved_dir = _resolve_instances_dir_opt(ctx, instances_dir)
         explicit_ids = _parse_note_ids_arg(note_ids_raw) if note_ids_raw is not None else None
+        inst = resolve_instance(track, resolved_dir)
+        _warn_if_stub(inst, as_json, "target")
 
         with PitchNetClient(inst.base_url) as client:
             if scale_spec is not None:
@@ -729,8 +772,8 @@ def tighten_cmd(
             else:
                 state = client.get_state()
                 scale_obj = parse_scale_from_state(
-                    str(state.get("key") or ""),
-                    str(state.get("scale") or ""),
+                    _optional_str(state.get("key"), "state.key"),
+                    _optional_str(state.get("scale"), "state.scale"),
                 )
             if explicit_ids is not None:
                 target_ids = explicit_ids
@@ -739,7 +782,7 @@ def tighten_cmd(
                 target_ids = [
                     _require_int(n["id"], "note.id")
                     for n in notes
-                    if not n.get("is_breath_or_sibilant", False)
+                    if not _is_breath_flag(n)
                 ]
 
             scale_pcs = sorted(set(scale_obj.pitch_classes))
@@ -759,6 +802,13 @@ def tighten_cmd(
                     drift_pct=drift,
                 )
             )
+            if api_response is not None and api_response.get("ok") is False:
+                raise BridgeApiError(
+                    str(
+                        api_response.get("error")
+                        or "PitchNet bridge POST /notes/quantize returned ok=false"
+                    )
+                )
     except (
         DiscoveryError,
         BridgeError,

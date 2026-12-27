@@ -454,3 +454,41 @@ def test_parse_rpp_non_finite_floats_and_empty_chords_scale(tmp_path: Path) -> N
     extreme_track = extreme_rpp.find_track("Extreme")
     assert extreme_track is not None
     assert extreme_track.midi_notes == []
+
+    # 400+ digit MIDI tick delta in .rpp must not raise OverflowError
+    huge_tick_rpp = parse_rpp_text(
+        "<REAPER_PROJECT 0.1 \"7.22\"\n"
+        "  TEMPO 120 4 4\n"
+        "  <TRACK\n"
+        "    NAME \"HugeTick\"\n"
+        "    <ITEM\n"
+        "      POSITION 0.0\n"
+        "      LENGTH 4.0\n"
+        "      <SOURCE MIDI\n"
+        "        HASDATA 1 960 QN\n"
+        f"        E {'1' + ('0' * 400)} 90 3C 80\n"
+        "        E 960 80 3C 00\n"
+        "      >\n"
+        "    >\n"
+        "  >\n"
+        ">\n"
+    )
+    huge_tick_track = huge_tick_rpp.find_track("HugeTick")
+    assert huge_tick_track is not None
+    assert huge_tick_track.midi_notes == []
+
+    # guide_notes with start_sec=1e308, duration_sec=1e308 (sum -> inf) rejected cleanly
+    overflow_span = tmp_path / "overflow_span.json"
+    overflow_span.write_text(
+        json.dumps(
+            {
+                "chords": [],
+                "guide_notes": [
+                    {"start_sec": 1e308, "duration_sec": 1e308, "midi_note": 60}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RppParseError):
+        load_chords_json(overflow_span)

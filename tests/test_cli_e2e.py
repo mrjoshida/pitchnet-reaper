@@ -1531,3 +1531,118 @@ def test_client_rejects_non_finite_json_3xx_size_cap_and_cli_timing_overflow(
     ls_single_pass = runner.invoke(main, ["ls", "--prune-stale", "--json"])
     assert ls_single_pass.exit_code == 0, ls_single_pass.output
     assert probe_counts == {57001: 1, 57002: 1}
+
+    # Accept-Encoding: identity header sent and Content-Encoding: gzip rejected before reading body
+    seen_accept_encodings: list[str] = []
+    body_iterated = False
+
+    class _UnreadGzipStream(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal body_iterated
+            body_iterated = True
+            yield b"should-never-be-read"
+
+    def gzip_handler(request: httpx.Request) -> httpx.Response:
+        seen_accept_encodings.append(request.headers.get("accept-encoding", ""))
+        return httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=_UnreadGzipStream(),
+        )
+
+    with PitchNetClient("http://127.0.0.1:57001", transport=httpx.MockTransport(gzip_handler)) as gz_cli:
+        with pytest.raises(BridgeApiError, match="Content-Encoding"):
+            gz_cli.get_state()
+    assert seen_accept_encodings == ["identity"]
+    assert body_iterated is False
+
+    # Explicit empty/whitespace --instances-dir rejected cleanly
+    for bad_dir in ("", "   "):
+        empty_dir_res = runner.invoke(main, ["ls", "--instances-dir", bad_dir, "--json"])
+        assert empty_dir_res.exit_code == 1
+        assert "cannot be empty" in json.loads(empty_dir_res.stderr)["error"]
+
+    # Invalid --note-ids fails BEFORE resolve_instance / probing
+    monkeypatch.setattr(
+        "pitchnet_reaper.cli.resolve_instance",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("should not resolve")),
+    )
+    bad_ids_res = runner.invoke(
+        main, ["tighten", "--track", "Lead Vox", "--note-ids", "abc", "--json"]
+    )
+    assert bad_ids_res.exit_code == 1
+    assert json.loads(bad_ids_res.stderr)["ok"] is False
+    monkeypatch.undo()
+
+    # Non-string key/scale, non-bool is_breath_or_sibilant, and HTTP 200 ok=false
+    monkeypatch.setenv("PITCHNET_IPC_DIR", str(instances_dir))
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.probe_port_status", lambda port, timeout=0.15: "open"
+    )
+    bad_state_t = httpx.MockTransport(
+        lambda req: httpx.Response(200, json={"track_name": "Lead Vox", "key": 0, "scale": []})
+    )
+    monkeypatch.setattr(
+        "pitchnet_reaper.cli.PitchNetClient",
+        lambda base_url, timeout=10.0: PitchNetClient(
+            base_url, timeout=timeout, transport=bad_state_t
+        ),
+    )
+    bad_ks_res = runner.invoke(main, ["tighten", "--track", "Lead Vox", "--dry-run", "--json"])
+    assert bad_ks_res.exit_code == 1
+    assert "state.key" in json.loads(bad_ks_res.stderr)["error"]
+
+    bad_breath_t = httpx.MockTransport(
+        lambda req: (
+            httpx.Response(200, json={"track_name": "Lead Vox", "key": "G", "scale": "major"})
+            if req.url.path == "/state"
+            else httpx.Response(
+                200,
+                json=[{**_make_note(1, 0.0, 0.5, 67), "is_breath_or_sibilant": "false"}],
+            )
+        )
+    )
+    monkeypatch.setattr(
+        "pitchnet_reaper.cli.PitchNetClient",
+        lambda base_url, timeout=10.0: PitchNetClient(
+            base_url, timeout=timeout, transport=bad_breath_t
+        ),
+    )
+    bad_br_res = runner.invoke(main, ["inspect", "--track", "Lead Vox", "--json"])
+    assert bad_br_res.exit_code == 1
+    assert "is_breath_or_sibilant" in json.loads(bad_br_res.stderr)["error"]
+
+    ok_false_t = httpx.MockTransport(
+        lambda req: (
+            httpx.Response(200, json={"track_name": "Lead Vox", "key": "G", "scale": "major"})
+            if req.url.path == "/state"
+            else (
+                httpx.Response(200, json=[_make_note(1, 0.0, 0.5, 67)])
+                if req.url.path == "/notes"
+                else httpx.Response(200, json={"ok": False, "error": "bridge rejected"})
+            )
+        )
+    )
+    monkeypatch.setattr(
+        "pitchnet_reaper.cli.PitchNetClient",
+        lambda base_url, timeout=10.0: PitchNetClient(
+            base_url, timeout=timeout, transport=ok_false_t
+        ),
+    )
+    for cmd_args in (
+        ["tighten", "--track", "Lead Vox", "--json"],
+        [
+            "harmonize",
+            "--src",
+            "Lead Vox",
+            "--dst",
+            "Lead Vox",
+            "--interval",
+            "3rd",
+            "--json",
+        ],
+    ):
+        ok_false_res = runner.invoke(main, cmd_args)
+        assert ok_false_res.exit_code == 1
+        assert "bridge rejected" in json.loads(ok_false_res.stderr)["error"]
