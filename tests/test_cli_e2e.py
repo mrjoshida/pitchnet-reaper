@@ -119,12 +119,18 @@ class _MockPitchNetServer:
                         },
                     )
                 elif self.path == "/capture/regions":
+                    if getattr(bridge_state, "capture_error", None):
+                        status_code, err_msg = bridge_state.capture_error
+                        self._send_json(status_code, {"ok": False, "error": err_msg})
+                        return
                     self._send_json(
                         200,
                         {
                             "ok": True,
+                            "mode": getattr(bridge_state, "capture_mode", "capture_armed"),
                             "start_sample": payload.get("start_sample"),
                             "end_sample": payload.get("end_sample"),
+                            "region_count": 1,
                         },
                     )
                 else:
@@ -173,6 +179,7 @@ def _write_instance_file(
     port: int,
     track_name: str,
     pid: int | None = None,
+    sample_rate: float = 48000.0,
 ) -> Path:
     path = instances_dir / f"{uuid}.json"
     path.write_text(
@@ -183,7 +190,7 @@ def _write_instance_file(
                 "port": port,
                 "track_name": track_name,
                 "format": "VST3",
-                "sample_rate": 48000.0,
+                "sample_rate": sample_rate,
             }
         ),
         encoding="utf-8",
@@ -222,7 +229,13 @@ def test_client_all_five_endpoints_and_errors() -> None:
             assert q_res["center_pct"] == 85.0
 
             cap_res = client.capture_regions(0, 480000)
-            assert cap_res == {"ok": True, "start_sample": 0, "end_sample": 480000}
+            assert cap_res == {
+                "ok": True,
+                "mode": "capture_armed",
+                "start_sample": 0,
+                "end_sample": 480000,
+                "region_count": 1,
+            }
 
             bridge.fail_next_status = 500
             with pytest.raises(BridgeApiError) as exc_info:
@@ -1853,3 +1866,143 @@ def test_audit5_client_deadline_and_harmonize_midi_clamp(
     )
     assert over_res.exit_code == 1
     assert "[-120, 120]" in json.loads(over_res.stderr)["error"]
+
+
+def test_capture_command_seconds_samples_dry_run_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instances_dir = tmp_path / "instances_cap"
+    instances_dir.mkdir()
+    bridge = MockBridgeState(
+        state={
+            "track_name": "Non-ARA Capture",
+            "key": "C",
+            "scale": "chromatic",
+            "bpm": 120.0,
+            "playhead_sec": 0.0,
+            "region_count": 0,
+        },
+        notes=[],
+    )
+    runner = CliRunner()
+    monkeypatch.setenv("PITCHNET_IPC_DIR", str(instances_dir))
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.is_pid_alive",
+        lambda pid: pid == os.getpid(),
+    )
+
+    with _MockPitchNetServer(bridge) as srv:
+        _write_instance_file(
+            instances_dir,
+            uuid="33333333-3333-3333-3333-333333333333",
+            port=srv.port,
+            track_name="Non-ARA Capture",
+            sample_rate=48000.0,
+        )
+
+        # Seconds conversion using descriptor sample_rate
+        res_sec = runner.invoke(
+            main,
+            ["capture", "--track", "Non-ARA Capture", "--start-sec", "0.5", "--end-sec", "2.0", "--json"],
+        )
+        assert res_sec.exit_code == 0, res_sec.output
+        data_sec = json.loads(res_sec.output)
+        assert data_sec["start_sample"] == 24000
+        assert data_sec["end_sample"] == 96000
+        assert data_sec["sample_rate"] == 48000.0
+        assert data_sec["response"]["mode"] == "capture_armed"
+
+        # Explicit sample args and human-readable output
+        res_samp = runner.invoke(
+            main,
+            ["capture", "--track", "Non-ARA Capture", "--start-sample", "48000", "--end-sample", "96000"],
+        )
+        assert res_samp.exit_code == 0, res_samp.output
+        assert "[capture_armed]" in res_samp.output
+        assert "regions=1" in res_samp.output
+
+        # --sample-rate override
+        res_sr = runner.invoke(
+            main,
+            [
+                "capture",
+                "--track",
+                "Non-ARA Capture",
+                "--start-sec",
+                "1.0",
+                "--end-sec",
+                "2.0",
+                "--sample-rate",
+                "44100",
+                "--json",
+            ],
+        )
+        assert res_sr.exit_code == 0, res_sr.output
+        data_sr = json.loads(res_sr.output)
+        assert data_sr["start_sample"] == 44100
+        assert data_sr["end_sample"] == 88200
+
+        # --dry-run sends no POST
+        post_count_before = sum(1 for m, _, _ in bridge.requests if m == "POST")
+        res_dry = runner.invoke(
+            main,
+            [
+                "capture",
+                "--track",
+                "Non-ARA Capture",
+                "--start-sec",
+                "3.0",
+                "--end-sec",
+                "4.0",
+                "--dry-run",
+                "--json",
+            ],
+        )
+        assert res_dry.exit_code == 0, res_dry.output
+        assert json.loads(res_dry.output)["dry_run"] is True
+        assert sum(1 for m, _, _ in bridge.requests if m == "POST") == post_count_before
+
+        # HTTP 409 / ok=false surfaces as exit code 1
+        bridge.capture_error = (409, "Requested sample range exceeds maximum capture length.")
+        res_409 = runner.invoke(
+            main,
+            ["capture", "--track", "Non-ARA Capture", "--start-sec", "0", "--end-sec", "400", "--json"],
+        )
+        assert res_409.exit_code == 1
+        assert "maximum capture length" in json.loads(res_409.stderr)["error"]
+        bridge.capture_error = None
+
+        # Invalid argument combinations
+        bad_invocations = [
+            ["capture", "--track", "Non-ARA Capture"],
+            ["capture", "--track", "Non-ARA Capture", "--start-sec", "0.5"],
+            ["capture", "--track", "Non-ARA Capture", "--start-sample", "0"],
+            ["capture", "--track", "Non-ARA Capture", "--start-sec", "0.5", "--end-sample", "48000"],
+            ["capture", "--track", "Non-ARA Capture", "--start-sec", "2.0", "--end-sec", "1.0"],
+            ["capture", "--track", "Non-ARA Capture", "--start-sec", "-0.1", "--end-sec", "1.0"],
+            ["capture", "--track", "Non-ARA Capture", "--start-sample", "100", "--end-sample", "100"],
+            ["capture", "--track", "Non-ARA Capture", "--start-sec", "0.0", "--end-sec", "1.0", "--sample-rate", "0"],
+        ]
+        for argv in bad_invocations:
+            res_bad = runner.invoke(main, argv + ["--json"])
+            assert res_bad.exit_code == 1, f"Expected failure for {argv}: {res_bad.output}"
+            assert json.loads(res_bad.stderr)["ok"] is False
+
+        # Rounding produces empty sample range
+        res_empty = runner.invoke(
+            main,
+            [
+                "capture",
+                "--track",
+                "Non-ARA Capture",
+                "--start-sec",
+                "0.0",
+                "--end-sec",
+                "0.000001",
+                "--sample-rate",
+                "1000",
+                "--json",
+            ],
+        )
+        assert res_empty.exit_code == 1
+        assert "empty" in json.loads(res_empty.stderr)["error"]

@@ -330,6 +330,29 @@ def test_cli_disambiguates_live_cpp_bridge_with_stub(tmp_path: Path) -> None:
         )
         assert harm.exit_code == 0, harm.output
         assert json.loads(harm.output)["response"]["ok"] is True
+
+        cap_res = runner.invoke(
+            main,
+            [
+                "capture",
+                "--track",
+                "Lead Vox",
+                "--start-sec",
+                "0.5",
+                "--end-sec",
+                "1.5",
+                "--instances-dir",
+                str(instances_dir),
+                "--json",
+            ],
+        )
+        assert cap_res.exit_code == 0, cap_res.output
+        cap_data = json.loads(cap_res.output)
+        assert cap_data["ok"] is True
+        assert cap_data["start_sample"] == round(0.5 * cap_data["sample_rate"])
+        assert cap_data["end_sample"] == round(1.5 * cap_data["sample_rate"])
+        assert cap_data["response"]["ok"] is True
+        assert cap_data["response"]["region_count"] >= 1
     finally:
         if proc.stdin is not None:
             try:
