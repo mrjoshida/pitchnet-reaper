@@ -126,6 +126,15 @@ def is_pid_alive(pid: int) -> bool:
     return True
 
 
+def _supports_dir_fd() -> bool:
+    return (
+        os.name == "posix"
+        and os.open in os.supports_dir_fd
+        and os.lstat in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+    )
+
+
 def _safe_unlink(
     path: Path | str,
     *,
@@ -133,7 +142,7 @@ def _safe_unlink(
     expected_dev_ino: tuple[int, int] | None = None,
 ) -> bool:
     try:
-        lst = os.lstat(path, dir_fd=dir_fd)
+        lst = os.lstat(path, dir_fd=dir_fd) if dir_fd is not None else os.lstat(path)
     except (FileNotFoundError, OSError):
         return False
     if not stat.S_ISREG(lst.st_mode):
@@ -143,7 +152,10 @@ def _safe_unlink(
     if expected_dev_ino is not None and (lst.st_dev, lst.st_ino) != expected_dev_ino:
         return False
     try:
-        os.unlink(path, dir_fd=dir_fd)
+        if dir_fd is not None:
+            os.unlink(path, dir_fd=dir_fd)
+        else:
+            os.unlink(path)
         return True
     except (FileNotFoundError, OSError):
         return False
@@ -151,6 +163,8 @@ def _safe_unlink(
 
 def _open_safe_instances_dir_fd(dir_path: Path) -> int | None:
     """Open instances directory with O_DIRECTORY|O_NOFOLLOW and verify POSIX ownership/mode."""
+    if not _supports_dir_fd():
+        return None
     flags = (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
@@ -176,17 +190,25 @@ def _open_safe_instances_dir_fd(dir_path: Path) -> int | None:
             finally:
                 os.close(parent_fd)
             resolved_parent = Path(os.path.realpath(dir_path)).parent
-            if resolved_parent.name == "pitchnet":
-                p_lst = os.lstat(resolved_parent)
-                if (
-                    stat.S_ISLNK(p_lst.st_mode)
-                    or not stat.S_ISDIR(p_lst.st_mode)
-                    or p_lst.st_uid != euid
-                    or (p_lst.st_mode & 0o022) != 0
-                    or (p_st.st_dev, p_st.st_ino) != (p_lst.st_dev, p_lst.st_ino)
-                ):
+            abs_parent = Path(os.path.abspath(dir_path)).parent
+            if resolved_parent.name == "pitchnet" or abs_parent.name == "pitchnet":
+                if p_st.st_uid != euid or (p_st.st_mode & 0o022) != 0:
                     os.close(dir_fd)
                     return None
+                parents_to_check = [resolved_parent]
+                if abs_parent != resolved_parent and abs_parent.name == "pitchnet":
+                    parents_to_check.append(abs_parent)
+                for p_path in parents_to_check:
+                    p_lst = os.lstat(p_path)
+                    if (
+                        stat.S_ISLNK(p_lst.st_mode)
+                        or not stat.S_ISDIR(p_lst.st_mode)
+                        or p_lst.st_uid != euid
+                        or (p_lst.st_mode & 0o022) != 0
+                        or (p_st.st_dev, p_st.st_ino) != (p_lst.st_dev, p_lst.st_ino)
+                    ):
+                        os.close(dir_fd)
+                        return None
     except OSError:
         os.close(dir_fd)
         return None
@@ -265,6 +287,8 @@ def is_playback_only_ara_stub(
     roles_norm = _normalize_ara_roles(ara_roles, strict=True)
     if roles_norm is None:
         return False
+    if ara_bound is not None and type(ara_bound) is not bool:
+        return False
     if ara_bound is False and len(roles_norm) > 0:
         return False
     if role_norm == "ara_playback_stub":
@@ -300,9 +324,10 @@ def _load_descriptor_status(
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
     )
     try:
-        fd = os.open(path, flags, dir_fd=dir_fd)
+        fd = os.open(path, flags, dir_fd=dir_fd) if dir_fd is not None else os.open(path, flags)
     except OSError as exc:
         if exc.errno in (getattr(errno, "ELOOP", -1), getattr(errno, "EISDIR", -1)):
             return None, "skip", None
@@ -492,8 +517,9 @@ def _deduplicate_by_uuid(entries: list[InstanceDescriptor]) -> list[InstanceDesc
     return deduped
 
 
-def _iter_json_entry_names(dir_fd: int) -> list[str]:
-    with os.scandir(dir_fd) as entries:
+def _iter_json_entry_names(dir_fd: int | None, dir_path: Path) -> list[str]:
+    target: int | Path = dir_fd if dir_fd is not None else dir_path
+    with os.scandir(target) as entries:
         return sorted(
             entry.name
             for entry in entries
@@ -501,6 +527,16 @@ def _iter_json_entry_names(dir_fd: int) -> list[str]:
             and not entry.is_symlink()
             and entry.is_file(follow_symlinks=False)
         )
+
+
+def _open_scan_context(dir_path: Path) -> tuple[bool, int | None]:
+    """Return (ok, dir_fd). On POSIX, fail closed if safe dir_fd open fails."""
+    if _supports_dir_fd():
+        dir_fd = _open_safe_instances_dir_fd(dir_path)
+        return (dir_fd is not None, dir_fd)
+    if not dir_path.is_dir() or dir_path.is_symlink():
+        return (False, None)
+    return (True, None)
 
 
 def discover_instances(
@@ -514,22 +550,23 @@ def discover_instances(
 ) -> list[InstanceDescriptor]:
     """Discover PitchNet instance descriptors, filtering or pruning dead/unreachable instances."""
     dir_path = get_instances_dir(instances_dir)
-    dir_fd = _open_safe_instances_dir_fd(dir_path)
-    if dir_fd is None:
+    ok, dir_fd = _open_scan_context(dir_path)
+    if not ok:
         return []
 
     collected: list[InstanceDescriptor] = []
     try:
-        for name in _iter_json_entry_names(dir_fd):
+        for name in _iter_json_entry_names(dir_fd, dir_path):
             json_path = dir_path / name
+            open_target: Path | str = name if dir_fd is not None else json_path
             desc, status, dev_ino = _load_descriptor_status(
-                name, dir_fd=dir_fd, full_path=json_path
+                open_target, dir_fd=dir_fd, full_path=json_path
             )
             if status != "ok" or desc is None:
                 if (
                     prune_stale
                     and status == "corrupt"
-                    and _safe_unlink(name, dir_fd=dir_fd, expected_dev_ino=dev_ino)
+                    and _safe_unlink(open_target, dir_fd=dir_fd, expected_dev_ino=dev_ino)
                 ):
                     if pruned_out is not None:
                         pruned_out.append(json_path)
@@ -540,7 +577,7 @@ def discover_instances(
             if not desc.alive:
                 if prune_stale:
                     if (
-                        _safe_unlink(name, dir_fd=dir_fd, expected_dev_ino=dev_ino)
+                        _safe_unlink(open_target, dir_fd=dir_fd, expected_dev_ino=dev_ino)
                         and pruned_out is not None
                     ):
                         pruned_out.append(json_path)
@@ -553,7 +590,7 @@ def discover_instances(
                 if port_status != "open":
                     if prune_stale and port_status == "refused":
                         if (
-                            _safe_unlink(name, dir_fd=dir_fd, expected_dev_ino=dev_ino)
+                            _safe_unlink(open_target, dir_fd=dir_fd, expected_dev_ino=dev_ino)
                             and pruned_out is not None
                         ):
                             pruned_out.append(json_path)
@@ -564,7 +601,8 @@ def discover_instances(
             if include_stubs or not desc.is_ara_stub:
                 collected.append(desc)
     finally:
-        os.close(dir_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
 
     results = _deduplicate_by_uuid(collected)
     results.sort(key=lambda item: (item.track_name.lower(), item.uuid, item.port))
@@ -578,33 +616,35 @@ def prune_stale_descriptors(
 ) -> list[Path]:
     """Delete stale or corrupt instance descriptor files and return the removed paths."""
     dir_path = get_instances_dir(instances_dir)
-    dir_fd = _open_safe_instances_dir_fd(dir_path)
-    if dir_fd is None:
+    ok, dir_fd = _open_scan_context(dir_path)
+    if not ok:
         return []
 
     removed: list[Path] = []
     try:
-        for name in _iter_json_entry_names(dir_fd):
+        for name in _iter_json_entry_names(dir_fd, dir_path):
             json_path = dir_path / name
+            open_target: Path | str = name if dir_fd is not None else json_path
             desc, status, dev_ino = _load_descriptor_status(
-                name, dir_fd=dir_fd, full_path=json_path
+                open_target, dir_fd=dir_fd, full_path=json_path
             )
             if status != "ok" or desc is None:
                 if status == "corrupt" and _safe_unlink(
-                    name, dir_fd=dir_fd, expected_dev_ino=dev_ino
+                    open_target, dir_fd=dir_fd, expected_dev_ino=dev_ino
                 ):
                     removed.append(json_path)
                 continue
             if not desc.alive:
-                if _safe_unlink(name, dir_fd=dir_fd, expected_dev_ino=dev_ino):
+                if _safe_unlink(open_target, dir_fd=dir_fd, expected_dev_ino=dev_ino):
                     removed.append(json_path)
                 continue
             # Only prune a live-PID descriptor when the port definitively refuses connections.
             if probe_port and probe_port_status(desc.port) == "refused":
-                if _safe_unlink(name, dir_fd=dir_fd, expected_dev_ino=dev_ino):
+                if _safe_unlink(open_target, dir_fd=dir_fd, expected_dev_ino=dev_ino):
                     removed.append(json_path)
     finally:
-        os.close(dir_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
     return removed
 
 
@@ -660,10 +700,20 @@ def _probe_candidate_activity(inst: InstanceDescriptor, timeout: float = 1.5) ->
                 has_project_valid=has_project_valid and ara_roles_valid,
             ):
                 return "stub"
-            if has_project_key and type(has_project) is bool and has_project is False:
+            if has_project_key:
+                return "unknown"
+            if role_valid and role_for_check.strip().lower() == "ara_playback_stub":
+                return "unknown"
+            if not (
+                has_editor_valid
+                and ara_bound_valid
+                and ara_roles_valid
+                and role_valid
+                and note_count_valid
+            ):
                 return "unknown"
 
-            # Legacy path (servers omitting has_project or using non-bool values)
+            # Legacy path (servers omitting has_project)
             if _is_int(note_count) and note_count > 0:
                 return "active"
 
@@ -700,7 +750,19 @@ def _probe_candidate_activity(inst: InstanceDescriptor, timeout: float = 1.5) ->
                 has_role_key
                 and isinstance(role, str)
                 and role.strip().lower() == "primary"
-                and not has_editor_key
+            ):
+                return "unknown"
+            if (
+                has_role_key
+                and isinstance(role, str)
+                and role.strip() == ""
+                and ara_bound is not True
+            ):
+                return "unknown"
+            if (
+                has_ara_roles_key
+                and strict_ara_roles is not None
+                and len(strict_ara_roles) == 0
             ):
                 return "unknown"
 
@@ -728,16 +790,17 @@ def find_exact_uuid_instance(
     if not needle_lower:
         return None
     dir_path = get_instances_dir(instances_dir)
-    dir_fd = _open_safe_instances_dir_fd(dir_path)
-    if dir_fd is None:
+    ok, dir_fd = _open_scan_context(dir_path)
+    if not ok:
         return None
 
     matches: list[InstanceDescriptor] = []
     try:
-        for name in _iter_json_entry_names(dir_fd):
+        for name in _iter_json_entry_names(dir_fd, dir_path):
             json_path = dir_path / name
+            open_target: Path | str = name if dir_fd is not None else json_path
             desc, status, _ = _load_descriptor_status(
-                name, dir_fd=dir_fd, full_path=json_path
+                open_target, dir_fd=dir_fd, full_path=json_path
             )
             if status != "ok" or desc is None or not desc.alive:
                 continue
@@ -747,7 +810,8 @@ def find_exact_uuid_instance(
                 continue
             matches.append(desc)
     finally:
-        os.close(dir_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
 
     deduped = _deduplicate_by_uuid(matches)
     if not deduped:

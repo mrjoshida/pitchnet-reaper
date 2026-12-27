@@ -101,7 +101,7 @@ def _resolve_instances_dir_opt(ctx: click.Context, raw: str | None) -> Path | No
         if source == click.core.ParameterSource.COMMANDLINE:
             raise ValueError("--instances-dir cannot be empty")
         return None
-    path = Path(raw)
+    path = Path(cleaned)
     if path.exists() and not path.is_dir():
         raise ValueError(f"--instances-dir must be a directory: {path}")
     return path
@@ -392,6 +392,9 @@ def inspect_cmd(
         playhead_sec = (
             0.0 if raw_playhead is None else _require_float(raw_playhead, "playhead_sec")
         )
+        state_track_name = _optional_str(state.get("track_name"), "state.track_name")
+        state_key = _optional_str(state.get("key"), "state.key")
+        state_scale = _optional_str(state.get("scale"), "state.scale")
 
         enriched_notes: list[dict[str, Any]] = []
         for note in notes:
@@ -448,8 +451,8 @@ def inspect_cmd(
         return
 
     click.echo(
-        f"Track: {_optional_str(state.get('track_name'), 'state.track_name') or inst.track_name} | "
-        f"Key: {_optional_str(state.get('key'), 'state.key')} {_optional_str(state.get('scale'), 'state.scale')} | "
+        f"Track: {state_track_name or inst.track_name} | "
+        f"Key: {state_key} {state_scale} | "
         f"BPM: {state.get('bpm') or ''} | "
         f"Playhead: {playhead_sec:.3f}s | "
         f"Regions: {state.get('region_count', 0)}"
@@ -763,12 +766,13 @@ def tighten_cmd(
             raise ValueError("--center and --drift must be finite numbers in 0..100")
         resolved_dir = _resolve_instances_dir_opt(ctx, instances_dir)
         explicit_ids = _parse_note_ids_arg(note_ids_raw) if note_ids_raw is not None else None
+        explicit_scale = parse_scale(scale_spec) if scale_spec is not None else None
         inst = resolve_instance(track, resolved_dir)
         _warn_if_stub(inst, as_json, "target")
 
         with PitchNetClient(inst.base_url) as client:
-            if scale_spec is not None:
-                scale_obj = parse_scale(scale_spec)
+            if explicit_scale is not None:
+                scale_obj = explicit_scale
             else:
                 state = client.get_state()
                 scale_obj = parse_scale_from_state(

@@ -204,6 +204,9 @@ def test_non_heptatonic_scale_and_chromatic_source_third_guards() -> None:
         parse_interval("-M3 below")
     with pytest.raises(ValueError, match="Cannot combine leading sign"):
         parse_interval("-3rd below")
+    for bad_8vb in ("8vb above", "8vb below", "-8vb"):
+        with pytest.raises(ValueError, match="Cannot combine direction with '8vb'"):
+            parse_interval(bad_8vb)
 
     # Malformed IntervalSpec raises ValueError instead of passing tautological assert
     with pytest.raises(ValueError, match="Invalid interval"):

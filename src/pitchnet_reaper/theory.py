@@ -417,6 +417,8 @@ def parse_interval(spec: str) -> IntervalSpec:
     # Octave aliases
     if lowered in ("8ve", "8va", "8vb", "octave", "8th"):
         if lowered == "8vb":
+            if has_trailing_dir or has_explicit_sign:
+                raise ValueError(f"Cannot combine direction with '8vb' in interval {raw!r}")
             direction = -1
         return IntervalSpec(steps=None, semitones=direction * 12, raw=raw)
 

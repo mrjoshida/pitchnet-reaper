@@ -1084,7 +1084,7 @@ def test_probe_candidate_activity_matrix(monkeypatch: pytest.MonkeyPatch, tmp_pa
     # Case/whitespace padded role with has_project=False -> stub
     assert run_probe({"role": "  ARA_Playback_Stub  ", "has_project": False}) == "stub"
 
-    # Omitted or malformed has_project with note_count=30 -> active
+    # Omitted has_project with note_count=30 -> active; malformed non-bool has_project -> unknown
     assert (
         run_probe({"ara_bound": True, "ara_roles": ["playback"], "note_count": 30}) == "active"
     )
@@ -1092,13 +1092,13 @@ def test_probe_candidate_activity_matrix(monkeypatch: pytest.MonkeyPatch, tmp_pa
         run_probe(
             {"ara_bound": True, "ara_roles": ["playback"], "has_project": "true", "note_count": 30}
         )
-        == "active"
+        == "unknown"
     )
     assert (
         run_probe(
             {"ara_bound": True, "ara_roles": ["playback"], "has_project": 1, "note_count": 30}
         )
-        == "active"
+        == "unknown"
     )
 
     # Stale descriptor note_count/has_project ignored when live /state returns note_count=0 & empty /notes
@@ -1490,3 +1490,105 @@ def test_explicit_null_descriptors_parent_traversal_safe_unlink_and_live_uuid_co
         find_exact_uuid_instance("coll-1111-0000-0000-000000000001", dup_live_dir)
     with pytest.raises(InstanceAmbiguousError):
         resolve_instance("coll-1111-0000-0000-000000000001", dup_live_dir)
+
+
+def test_audit4_parent_symlink_stub_probe_and_direct_helper_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for symlinked pitchnet parent, null/malformed has_project, legacy fallback, and direct ara_bound."""
+    from pitchnet_reaper.discovery import _probe_candidate_activity
+
+    live_pid = os.getpid()
+    if os.name == "posix":
+        monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+        shared_dir = tmp_path / "shared_dir"
+        shared_dir.mkdir(0o777)
+        shared_instances = shared_dir / "instances"
+        shared_instances.mkdir(0o700)
+        _write_descriptor(
+            shared_instances,
+            "a.json",
+            uuid="symp-1",
+            pid=live_pid,
+            port=56301,
+            track_name="Vox",
+        )
+        sym_parent = tmp_path / "pitchnet"
+        sym_parent.symlink_to(shared_dir)
+        assert discover_instances(sym_parent / "instances", probe_port=False) == []
+
+    def run_probe(state_payload: dict[str, object], notes_payload: list[dict[str, object]]) -> str:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/state":
+                return httpx.Response(200, json=state_payload)
+            return httpx.Response(200, json=notes_payload)
+
+        real_client = httpx.Client
+
+        def fake_client(*args: object, **kwargs: object) -> httpx.Client:
+            kwargs["transport"] = httpx.MockTransport(handler)
+            return real_client(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr("pitchnet_reaper.client.httpx.Client", fake_client)
+        inst = InstanceDescriptor(
+            uuid="audit4-probe",
+            pid=live_pid,
+            port=56302,
+            track_name="Lead Vox",
+            format="VST3",
+            sample_rate=48000.0,
+            path=tmp_path / "p.json",
+            alive=True,
+        )
+        return _probe_candidate_activity(inst)
+
+    non_empty_notes = [{"id": 1, "midi_note": 60}]
+    assert (
+        run_probe(
+            {"role": "ara_playback_stub", "has_project": None, "note_count": 30},
+            non_empty_notes,
+        )
+        == "unknown"
+    )
+    assert (
+        run_probe(
+            {
+                "role": "primary",
+                "ara_bound": True,
+                "ara_roles": ["playback"],
+                "has_editor": False,
+                "has_project": "false",
+                "note_count": 30,
+            },
+            non_empty_notes,
+        )
+        == "unknown"
+    )
+    assert (
+        run_probe(
+            {
+                "role": "primary",
+                "has_editor": False,
+                "region_count": 0,
+                "key": "C",
+                "scale": "chromatic",
+            },
+            [],
+        )
+        == "unknown"
+    )
+    assert (
+        run_probe(
+            {"role": "", "region_count": 0, "key": "C", "scale": "chromatic"},
+            [],
+        )
+        == "unknown"
+    )
+    assert (
+        run_probe(
+            {"ara_roles": [], "region_count": 0, "key": "C", "scale": "chromatic"},
+            [],
+        )
+        == "unknown"
+    )
+    assert is_playback_only_ara_stub("ara_playback_stub", "yes", (), False, False) is False

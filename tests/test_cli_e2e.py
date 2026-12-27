@@ -1646,3 +1646,97 @@ def test_client_rejects_non_finite_json_3xx_size_cap_and_cli_timing_overflow(
         ok_false_res = runner.invoke(main, cmd_args)
         assert ok_false_res.exit_code == 1
         assert "bridge rejected" in json.loads(ok_false_res.stderr)["error"]
+
+
+def test_audit4_inspect_state_validation_empty_notes_whitespace_dir_and_tighten_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for inspect /state validation, empty notes text output, whitespace --instances-dir, and early tighten --scale."""
+    instances_dir = tmp_path / "instances"
+    instances_dir.mkdir(0o700)
+    (instances_dir / "lead.json").write_text(
+        json.dumps(
+            {
+                "uuid": "audit4-cli-0000-0000-000000000001",
+                "pid": os.getpid(),
+                "port": 56401,
+                "track_name": "Lead Vox",
+                "format": "VST3",
+                "sample_rate": 48000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PITCHNET_IPC_DIR", str(instances_dir))
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.probe_port_status", lambda port, timeout=0.15: "open"
+    )
+    runner = CliRunner()
+
+    # Non-string track_name, key, or scale in GET /state fails cleanly in both text and --json modes
+    for bad_state in (
+        {"track_name": 123, "key": "G", "scale": "major", "playhead_sec": 0.0},
+        {"track_name": "Lead Vox", "key": 0, "scale": "major", "playhead_sec": 0.0},
+        {"track_name": "Lead Vox", "key": "G", "scale": [], "playhead_sec": 0.0},
+    ):
+        bad_t = httpx.MockTransport(
+            lambda req, payload=bad_state: (
+                httpx.Response(200, json=payload)
+                if req.url.path == "/state"
+                else httpx.Response(200, json=[])
+            )
+        )
+        monkeypatch.setattr(
+            "pitchnet_reaper.cli.PitchNetClient",
+            lambda base_url, timeout=10.0, tr=bad_t: PitchNetClient(
+                base_url, timeout=timeout, transport=tr
+            ),
+        )
+        for extra in ([], ["--json"]):
+            res = runner.invoke(main, ["inspect", "--track", "Lead Vox", *extra])
+            assert res.exit_code == 1
+            if extra:
+                assert json.loads(res.stderr)["ok"] is False
+            else:
+                assert "Error:" in res.stderr
+
+    # Empty notes text mode succeeds without UnboundLocalError
+    empty_t = httpx.MockTransport(
+        lambda req: (
+            httpx.Response(
+                200,
+                json={"track_name": "Lead Vox", "key": "G", "scale": "major", "bpm": 120.0, "playhead_sec": 0.0},
+            )
+            if req.url.path == "/state"
+            else httpx.Response(200, json=[])
+        )
+    )
+    monkeypatch.setattr(
+        "pitchnet_reaper.cli.PitchNetClient",
+        lambda base_url, timeout=10.0: PitchNetClient(
+            base_url, timeout=timeout, transport=empty_t
+        ),
+    )
+    empty_res = runner.invoke(main, ["inspect", "--track", "Lead Vox"])
+    assert empty_res.exit_code == 0, empty_res.output
+    assert "Track: Lead Vox | Key: G major" in empty_res.output
+    assert "No notes detected." in empty_res.output
+
+    # Whitespace-padded --instances-dir resolves cleanly
+    ws_res = runner.invoke(
+        main, ["ls", "--instances-dir", f"  {instances_dir}  ", "--json"]
+    )
+    assert ws_res.exit_code == 0, ws_res.output
+    assert len(json.loads(ws_res.output)["instances"]) == 1
+
+    # Invalid tighten --scale fails before resolve_instance is invoked
+    def _boom(*args: object, **kwargs: object) -> object:
+        raise AssertionError("resolve_instance must not run for invalid --scale")
+
+    monkeypatch.setattr("pitchnet_reaper.cli.resolve_instance", _boom)
+    bad_scale_res = runner.invoke(
+        main, ["tighten", "--track", "Lead Vox", "--scale", "not-a-scale", "--json"]
+    )
+    assert bad_scale_res.exit_code == 1
+    assert json.loads(bad_scale_res.stderr)["ok"] is False
