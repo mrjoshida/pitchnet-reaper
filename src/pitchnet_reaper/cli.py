@@ -862,6 +862,43 @@ _MAX_INT64 = (1 << 63) - 1
 _MAX_EXACT_FLOAT_INT = 1 << 53
 
 
+def _convert_capture_range(
+    has_sec: bool,
+    s_sec_in: float,
+    e_sec_in: float,
+    start_samp_in: int,
+    end_samp_in: int,
+    resolved_sr: float,
+) -> tuple[int, int, float, float]:
+    """Convert and bounds-check a capture range against resolved_sr before any POST."""
+    if not math.isfinite(resolved_sr) or resolved_sr <= 0.0:
+        raise ValueError(
+            f"Sample rate must be finite and > 0, got {resolved_sr!r}. Pass --sample-rate."
+        )
+    if has_sec:
+        s_prod = s_sec_in * resolved_sr
+        e_prod = e_sec_in * resolved_sr
+        if not math.isfinite(s_prod) or not math.isfinite(e_prod):
+            raise ValueError("Sample conversion overflowed to a non-finite value.")
+        if e_prod > float(_MAX_EXACT_FLOAT_INT):
+            raise ValueError(
+                f"Converted sample position exceeds exact float64 range ({_MAX_EXACT_FLOAT_INT})."
+            )
+        start_samp = int(round(s_prod))
+        end_samp = int(round(e_prod))
+        if end_samp <= start_samp:
+            raise ValueError(
+                "Converted sample range is empty (end_sample <= start_sample); use a wider range."
+            )
+        return start_samp, end_samp, s_sec_in, e_sec_in
+
+    s_sec = float(start_samp_in) / resolved_sr
+    e_sec = float(end_samp_in) / resolved_sr
+    if not math.isfinite(s_sec) or not math.isfinite(e_sec):
+        raise ValueError("Converted second range overflowed to a non-finite value.")
+    return start_samp_in, end_samp_in, s_sec, e_sec
+
+
 @main.command("capture")
 @click.option("--track", required=True, help="Track name or UUID prefix of the PitchNet instance.")
 @click.option("--start-sec", type=float, default=None, help="Range start time in seconds (>= 0).")
@@ -872,7 +909,7 @@ _MAX_EXACT_FLOAT_INT = 1 << 53
     "--sample-rate",
     type=float,
     default=None,
-    help="Optional sample rate override for converting seconds to samples.",
+    help="Optional sample rate override for seconds/samples conversion.",
 )
 @click.option(
     "--dry-run",
@@ -924,6 +961,10 @@ def capture_cmd(
         else:
             resolved_sr_override = None
 
+        s_sec_in = 0.0
+        e_sec_in = 0.0
+        start_samp_in = 0
+        end_samp_in = 0
         if has_sec:
             assert start_sec is not None and end_sec is not None
             s_sec_in = _require_float(start_sec, "--start-sec")
@@ -943,46 +984,32 @@ def capture_cmd(
             if end_samp_in > _MAX_INT64:
                 raise ValueError(f"--end-sample must be <= {_MAX_INT64}.")
 
+        preconverted: tuple[int, int, float, float] | None = None
+        if resolved_sr_override is not None:
+            preconverted = _convert_capture_range(
+                has_sec, s_sec_in, e_sec_in, start_samp_in, end_samp_in, resolved_sr_override
+            )
+
         resolved_dir = _resolve_instances_dir_opt(ctx, instances_dir)
         inst = resolve_instance(track, resolved_dir)
         _warn_if_stub(inst, as_json, "target")
 
-        resolved_sr = (
-            resolved_sr_override
-            if resolved_sr_override is not None
-            else _require_float(inst.sample_rate, "instance.sample_rate")
-        )
-        if not math.isfinite(resolved_sr) or resolved_sr <= 0.0:
-            raise ValueError(
-                f"Instance sample rate must be finite and > 0, got {resolved_sr!r}. Pass --sample-rate."
-            )
-
-        if has_sec:
-            s_sec = s_sec_in
-            e_sec = e_sec_in
-            s_prod = s_sec * resolved_sr
-            e_prod = e_sec * resolved_sr
-            if not math.isfinite(s_prod) or not math.isfinite(e_prod):
-                raise ValueError("Sample conversion overflowed to a non-finite value.")
-            if e_prod > float(_MAX_EXACT_FLOAT_INT):
-                raise ValueError(
-                    f"Converted sample position exceeds exact float64 range ({_MAX_EXACT_FLOAT_INT})."
-                )
-            start_samp = int(round(s_prod))
-            end_samp = int(round(e_prod))
-            if end_samp <= start_samp:
-                raise ValueError(
-                    "Converted sample range is empty (end_sample <= start_sample); use a wider range."
-                )
-            if end_samp > _MAX_INT64:
-                raise ValueError(f"Converted end_sample must be <= {_MAX_INT64}.")
+        if preconverted is not None:
+            assert resolved_sr_override is not None
+            resolved_sr = resolved_sr_override
+            start_samp, end_samp, s_sec, e_sec = preconverted
         else:
-            start_samp = start_samp_in
-            end_samp = end_samp_in
-            s_sec = float(start_samp) / resolved_sr
-            e_sec = float(end_samp) / resolved_sr
-            if not math.isfinite(s_sec) or not math.isfinite(e_sec):
-                raise ValueError("Converted second range overflowed to a non-finite value.")
+            try:
+                resolved_sr = _require_float(inst.sample_rate, "instance.sample_rate")
+            except ValueError as exc:
+                raise ValueError(f"{exc}. Pass --sample-rate.") from exc
+            if resolved_sr <= 0.0:
+                raise ValueError(
+                    f"Instance sample rate must be finite and > 0, got {resolved_sr!r}. Pass --sample-rate."
+                )
+            start_samp, end_samp, s_sec, e_sec = _convert_capture_range(
+                has_sec, s_sec_in, e_sec_in, start_samp_in, end_samp_in, resolved_sr
+            )
 
         api_response: dict[str, Any] | None = None
         mode_label = "DRY RUN"
@@ -991,17 +1018,35 @@ def capture_cmd(
             with PitchNetClient(inst.base_url) as client:
                 api_response = client.capture_regions(start_samp, end_samp)
             if api_response.get("ok") is not True:
-                raise BridgeApiError(
-                    str(
-                        api_response.get("error")
-                        or "PitchNet bridge POST /capture/regions did not return ok=true"
-                    )
+                err_raw = api_response.get("error")
+                err_msg = (
+                    err_raw.strip()
+                    if isinstance(err_raw, str) and err_raw.strip()
+                    else "PitchNet bridge POST /capture/regions did not return ok=true"
                 )
-            mode_label = _optional_str(api_response.get("mode"), "response.mode") or "OK"
+                raise BridgeApiError(err_msg)
+            if "start_sample" in api_response and api_response["start_sample"] is not None:
+                echoed_start = _require_int(api_response["start_sample"], "response.start_sample")
+                if echoed_start != start_samp:
+                    raise BridgeApiError(
+                        f"Bridge echoed start_sample={echoed_start}, expected {start_samp}."
+                    )
+            if "end_sample" in api_response and api_response["end_sample"] is not None:
+                echoed_end = _require_int(api_response["end_sample"], "response.end_sample")
+                if echoed_end != end_samp:
+                    raise BridgeApiError(
+                        f"Bridge echoed end_sample={echoed_end}, expected {end_samp}."
+                    )
+            mode_raw = _optional_str(api_response.get("mode"), "response.mode").strip()
+            mode_label = mode_raw or "OK"
             if "region_count" in api_response and api_response["region_count"] is not None:
                 region_count_val = _require_int(
                     api_response["region_count"], "response.region_count"
                 )
+                if region_count_val < 0:
+                    raise ValueError(
+                        f"Expected non-negative integer for response.region_count, got {region_count_val}."
+                    )
     except (
         DiscoveryError,
         BridgeError,

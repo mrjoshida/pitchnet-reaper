@@ -1941,6 +1941,8 @@ def test_capture_command_seconds_samples_dry_run_and_errors(
         nz_data = json.loads(res_neg_zero.output)
         assert nz_data["start_sec"] == 0.0
         assert nz_data["start_sample"] == 0
+        post_reqs = [(p, body) for m, p, body in bridge.requests if m == "POST"]
+        assert post_reqs[-1] == ("/capture/regions", {"start_sample": 0, "end_sample": 48000})
 
         # Explicit sample args and human-readable output
         res_samp = runner.invoke(
@@ -1950,6 +1952,8 @@ def test_capture_command_seconds_samples_dry_run_and_errors(
         assert res_samp.exit_code == 0, res_samp.output
         assert "[capture_armed]" in res_samp.output
         assert "regions=1" in res_samp.output
+        post_reqs = [(p, body) for m, p, body in bridge.requests if m == "POST"]
+        assert post_reqs[-1] == ("/capture/regions", {"start_sample": 48000, "end_sample": 96000})
 
         # --sample-rate override
         res_sr = runner.invoke(
@@ -1971,6 +1975,8 @@ def test_capture_command_seconds_samples_dry_run_and_errors(
         data_sr = json.loads(res_sr.output)
         assert data_sr["start_sample"] == 44100
         assert data_sr["end_sample"] == 88200
+        post_reqs = [(p, body) for m, p, body in bridge.requests if m == "POST"]
+        assert post_reqs[-1] == ("/capture/regions", {"start_sample": 44100, "end_sample": 88200})
 
         # --dry-run sends no POST and reports response=null in JSON and [DRY RUN] in text
         post_count_before = sum(1 for m, _, _ in bridge.requests if m == "POST")
@@ -2027,11 +2033,18 @@ def test_capture_command_seconds_samples_dry_run_and_errors(
         assert "Error:" in res_409_txt.stderr
         bridge.capture_error = None
 
-        # HTTP 200 with ok=False or missing ok must fail cleanly
+        # HTTP 200 with ok=False, missing ok, whitespace/negative fields, or echoed range mismatch fail cleanly
         for bad_raw in (
             {"ok": False, "error": "busy"},
+            {"ok": False, "error": "   "},
             {"mode": "capture_armed"},
             {"ok": "true", "mode": "capture_armed"},
+            {"ok": True, "start_sample": 1, "end_sample": 48000},
+            {"ok": True, "start_sample": 0, "end_sample": 999},
+            {"ok": True, "start_sample": "bad", "end_sample": 48000},
+            {"ok": True, "mode": 123, "region_count": 1},
+            {"ok": True, "mode": "capture_armed", "region_count": -1},
+            {"ok": True, "mode": "capture_armed", "region_count": True},
         ):
             bridge.capture_raw_response = bad_raw
             res_bad_ok = runner.invoke(
@@ -2040,16 +2053,45 @@ def test_capture_command_seconds_samples_dry_run_and_errors(
             )
             assert res_bad_ok.exit_code == 1, f"Expected failure for {bad_raw}"
             assert json.loads(res_bad_ok.stderr)["ok"] is False
+
+        # Minimal {"ok": true} and whitespace mode fall back to [OK]
+        bridge.capture_raw_response = {"ok": True, "mode": "   "}
+        res_min_ok = runner.invoke(
+            main,
+            ["capture", "--track", "Non-ARA Capture", "--start-sec", "0", "--end-sec", "1"],
+        )
+        assert res_min_ok.exit_code == 0, res_min_ok.output
+        assert "[OK]" in res_min_ok.output
         bridge.capture_raw_response = None
 
-        # Subnormal --sample-rate causing float(sample) / sr overflow must fail BEFORE POST
+        # Valid INT64_MAX dry-run succeeds cleanly
+        res_max_i64 = runner.invoke(
+            main,
+            [
+                "capture",
+                "--track",
+                "Non-ARA Capture",
+                "--start-sample",
+                "0",
+                "--end-sample",
+                str((1 << 63) - 1),
+                "--sample-rate",
+                "48000",
+                "--dry-run",
+                "--json",
+            ],
+        )
+        assert res_max_i64.exit_code == 0, res_max_i64.output
+        assert json.loads(res_max_i64.output)["end_sample"] == (1 << 63) - 1
+
+        # Subnormal --sample-rate causing float(sample) / sr overflow must fail BEFORE discovery & POST
         post_count_pre_ovf = sum(1 for m, _, _ in bridge.requests if m == "POST")
         res_subnormal = runner.invoke(
             main,
             [
                 "capture",
                 "--track",
-                "Non-ARA Capture",
+                "DoesNotExist",
                 "--start-sample",
                 "0",
                 "--end-sample",
@@ -2063,6 +2105,25 @@ def test_capture_command_seconds_samples_dry_run_and_errors(
         assert "overflow" in json.loads(res_subnormal.stderr)["error"].lower()
         assert sum(1 for m, _, _ in bridge.requests if m == "POST") == post_count_pre_ovf
 
+        # Explicit --sample-rate runs empty/overflow checks BEFORE instance discovery
+        res_pre_empty = runner.invoke(
+            main,
+            [
+                "capture",
+                "--track",
+                "DoesNotExist",
+                "--start-sec",
+                "0.0",
+                "--end-sec",
+                "0.000001",
+                "--sample-rate",
+                "1000",
+                "--json",
+            ],
+        )
+        assert res_pre_empty.exit_code == 1
+        assert "empty" in json.loads(res_pre_empty.stderr)["error"].lower()
+
         # Range validation fails BEFORE instance discovery
         res_pre_disc = runner.invoke(
             main,
@@ -2071,33 +2132,38 @@ def test_capture_command_seconds_samples_dry_run_and_errors(
         assert res_pre_disc.exit_code == 1
         assert "0 <= --start-sec < --end-sec" in json.loads(res_pre_disc.stderr)["error"]
 
-        # Invalid argument combinations & numeric overflow edge matrix
+        # Invalid argument combinations & numeric overflow edge matrix (zero POSTs + error substrings)
+        post_count_matrix = sum(1 for m, _, _ in bridge.requests if m == "POST")
         int64_over = str(1 << 63)
         bad_invocations = [
-            ["capture", "--track", "Non-ARA Capture"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sec", "0.5"],
-            ["capture", "--track", "Non-ARA Capture", "--end-sec", "1.5"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sample", "0"],
-            ["capture", "--track", "Non-ARA Capture", "--end-sample", "100"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sec", "0.5", "--end-sample", "48000"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sample", "0", "--end-sec", "1.0"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sec", "2.0", "--end-sec", "1.0"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sec", "1.0", "--end-sec", "1.0"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sec", "-0.1", "--end-sec", "1.0"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sample", "-1", "--end-sample", "100"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sample", "100", "--end-sample", "100"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sample", "0", "--end-sample", int64_over],
-            ["capture", "--track", "Non-ARA Capture", "--start-sec", "nan", "--end-sec", "1.0"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sec", "0.0", "--end-sec", "inf"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sec", "0.0", "--end-sec", "1e308"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sec", "0.0", "--end-sec", "1e12"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sec", "0.0", "--end-sec", "1.0", "--sample-rate", "0"],
-            ["capture", "--track", "Non-ARA Capture", "--start-sec", "0.0", "--end-sec", "1.0", "--sample-rate", "nan"],
+            (["capture", "--track", "Non-ARA Capture"], "provide either"),
+            (["capture", "--track", "Non-ARA Capture", "--start-sec", "0.5"], "required together"),
+            (["capture", "--track", "Non-ARA Capture", "--end-sec", "1.5"], "required together"),
+            (["capture", "--track", "Non-ARA Capture", "--start-sample", "0"], "required together"),
+            (["capture", "--track", "Non-ARA Capture", "--end-sample", "100"], "required together"),
+            (["capture", "--track", "Non-ARA Capture", "--start-sec", "0.5", "--end-sample", "48000"], "not both"),
+            (["capture", "--track", "Non-ARA Capture", "--start-sample", "0", "--end-sec", "1.0"], "not both"),
+            (["capture", "--track", "Non-ARA Capture", "--start-sec", "2.0", "--end-sec", "1.0"], "0 <="),
+            (["capture", "--track", "Non-ARA Capture", "--start-sec", "1.0", "--end-sec", "1.0"], "0 <="),
+            (["capture", "--track", "Non-ARA Capture", "--start-sec", "-0.1", "--end-sec", "1.0"], "0 <="),
+            (["capture", "--track", "Non-ARA Capture", "--start-sample", "-1", "--end-sample", "100"], "0 <="),
+            (["capture", "--track", "Non-ARA Capture", "--start-sample", "100", "--end-sample", "100"], "0 <="),
+            (["capture", "--track", "Non-ARA Capture", "--start-sample", "0", "--end-sample", int64_over], "<="),
+            (["capture", "--track", "Non-ARA Capture", "--start-sec", "nan", "--end-sec", "1.0"], "non-finite"),
+            (["capture", "--track", "Non-ARA Capture", "--start-sec", "0.0", "--end-sec", "inf"], "non-finite"),
+            (["capture", "--track", "Non-ARA Capture", "--start-sec", "0.0", "--end-sec", "1e308"], "overflow"),
+            (["capture", "--track", "Non-ARA Capture", "--start-sec", "0.0", "--end-sec", "1e12"], "float64"),
+            (["capture", "--track", "Non-ARA Capture", "--start-sec", "0.0", "--end-sec", "1.0", "--sample-rate", "0"], "> 0"),
+            (["capture", "--track", "Non-ARA Capture", "--start-sec", "0.0", "--end-sec", "1.0", "--sample-rate", "nan"], "non-finite"),
+            (["capture", "--track", "Non-ARA Capture", "--start-sec", "0.0", "--end-sec", "1.0", "--sample-rate", "-48000"], "> 0"),
         ]
-        for argv in bad_invocations:
+        for argv, expected_sub in bad_invocations:
             res_bad = runner.invoke(main, argv + ["--json"])
             assert res_bad.exit_code == 1, f"Expected failure for {argv}: {res_bad.output}"
-            assert json.loads(res_bad.stderr)["ok"] is False
+            err_obj = json.loads(res_bad.stderr)
+            assert err_obj["ok"] is False
+            assert expected_sub in err_obj["error"].lower(), f"{expected_sub!r} not in {err_obj['error']!r}"
+        assert sum(1 for m, _, _ in bridge.requests if m == "POST") == post_count_matrix
 
         # Rounding produces empty sample range
         res_empty = runner.invoke(

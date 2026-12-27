@@ -349,14 +349,35 @@ def test_cli_disambiguates_live_cpp_bridge_with_stub(tmp_path: Path) -> None:
         assert cap_res.exit_code == 0, cap_res.output
         cap_data = json.loads(cap_res.output)
         assert cap_data["ok"] is True
-        assert cap_data["start_sample"] == round(0.5 * cap_data["sample_rate"])
-        assert cap_data["end_sample"] == round(1.5 * cap_data["sample_rate"])
-        assert cap_data["sample_rate"] > 0.0
+        assert cap_data["sample_rate"] == 48000.0
+        assert cap_data["start_sample"] == 24000
+        assert cap_data["end_sample"] == 72000
         assert cap_data["response"]["ok"] is True
         assert isinstance(cap_data["response"]["mode"], str) and cap_data["response"]["mode"]
-        assert cap_data["response"]["start_sample"] == cap_data["start_sample"]
-        assert cap_data["response"]["end_sample"] == cap_data["end_sample"]
+        assert cap_data["response"]["start_sample"] == 24000
+        assert cap_data["response"]["end_sample"] == 72000
         assert cap_data["response"]["region_count"] >= 1
+
+        cap_samp_res = runner.invoke(
+            main,
+            [
+                "capture",
+                "--track",
+                "Lead Vox",
+                "--start-sample",
+                "48000",
+                "--end-sample",
+                "96000",
+                "--instances-dir",
+                str(instances_dir),
+                "--json",
+            ],
+        )
+        assert cap_samp_res.exit_code == 0, cap_samp_res.output
+        cap_samp_data = json.loads(cap_samp_res.output)
+        assert cap_samp_data["start_sample"] == 48000
+        assert cap_samp_data["end_sample"] == 96000
+        assert cap_samp_data["response"]["ok"] is True
     finally:
         if proc.stdin is not None:
             try:
