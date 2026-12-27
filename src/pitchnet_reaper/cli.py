@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -90,6 +91,8 @@ def _note_midpoint(note: dict[str, Any]) -> float:
 def _align_source_note(
     dst_note: dict[str, Any],
     src_notes: list[dict[str, Any]],
+    *,
+    max_gap_sec: float = 0.25,
 ) -> dict[str, Any] | None:
     if not src_notes:
         return None
@@ -102,7 +105,8 @@ def _align_source_note(
     best_overlap_dist = float("inf")
     best_overlap_note: dict[str, Any] | None = None
 
-    nearest_dist = float("inf")
+    best_gap = float("inf")
+    best_gap_dist = float("inf")
     nearest_note: dict[str, Any] | None = None
 
     for src in src_notes:
@@ -120,9 +124,14 @@ def _align_source_note(
                 best_overlap = overlap
                 best_overlap_dist = dist
                 best_overlap_note = src
+            continue
 
-        if dist < nearest_dist:
-            nearest_dist = dist
+        gap = max(src_start - dst_end, dst_start - src_end, 0.0)
+        if gap <= max_gap_sec and (
+            gap < best_gap or (abs(gap - best_gap) < 1e-9 and dist < best_gap_dist)
+        ):
+            best_gap = gap
+            best_gap_dist = dist
             nearest_note = src
 
     return best_overlap_note if best_overlap_note is not None else nearest_note
@@ -262,30 +271,30 @@ def inspect_cmd(
         with PitchNetClient(inst.base_url) as client:
             state = client.get_state()
             notes = client.get_notes()
-    except (DiscoveryError, RppParseError, BridgeError) as exc:
+
+        enriched_notes: list[dict[str, Any]] = []
+        for note in notes:
+            mid_sec = _note_midpoint(note)
+            chord_obj = _active_chord_at(mid_sec, project, guide)
+            guide_notes = _guide_notes_at(mid_sec, project, guide)
+            midi_val = int(note["midi_note"])
+            enriched = dict(note)
+            enriched["note_name"] = midi_to_note_name(midi_val)
+            enriched["chord"] = chord_obj.symbol if chord_obj is not None else None
+            enriched["guide_notes"] = [
+                {
+                    "pitch": gn.pitch,
+                    "note_name": midi_to_note_name(gn.pitch),
+                    "track_name": gn.track_name,
+                    "start_sec": gn.start_sec,
+                    "duration_sec": gn.duration_sec,
+                }
+                for gn in guide_notes
+            ]
+            enriched_notes.append(enriched)
+    except (DiscoveryError, RppParseError, BridgeError, KeyError, TypeError, ValueError) as exc:
         _fail(ctx, exc, as_json)
         return
-
-    enriched_notes: list[dict[str, Any]] = []
-    for note in notes:
-        mid_sec = _note_midpoint(note)
-        chord_obj = _active_chord_at(mid_sec, project, guide)
-        guide_notes = _guide_notes_at(mid_sec, project, guide)
-        midi_val = int(note["midi_note"])
-        enriched = dict(note)
-        enriched["note_name"] = midi_to_note_name(midi_val)
-        enriched["chord"] = chord_obj.symbol if chord_obj is not None else None
-        enriched["guide_notes"] = [
-            {
-                "pitch": gn.pitch,
-                "note_name": midi_to_note_name(gn.pitch),
-                "track_name": gn.track_name,
-                "start_sec": gn.start_sec,
-                "duration_sec": gn.duration_sec,
-            }
-            for gn in guide_notes
-        ]
-        enriched_notes.append(enriched)
 
     if as_json:
         payload = {
@@ -350,6 +359,19 @@ def inspect_cmd(
     default=None,
     help="Optional JSON chord/guide sidecar file.",
 )
+@click.option(
+    "--max-gap",
+    type=float,
+    default=0.25,
+    show_default=True,
+    help="Max edge-to-edge gap in seconds for non-overlapping note alignment.",
+)
+@click.option(
+    "--preserve-src-cents",
+    is_flag=True,
+    default=False,
+    help="Carry source note cents offset onto harmonized target pitch.",
+)
 @click.option("--dry-run", is_flag=True, default=False, help="Preview edits without sending POST /notes/edit.")
 @click.option(
     "--instances-dir",
@@ -368,12 +390,16 @@ def harmonize_cmd(
     scale_spec: str | None,
     rpp_path: Path | None,
     chords_path: Path | None,
+    max_gap: float,
+    preserve_src_cents: bool,
     dry_run: bool,
     instances_dir: Path | None,
     as_json: bool,
 ) -> None:
     """Compute diatonic/chord-aware harmonies from source to destination track."""
     try:
+        if not math.isfinite(max_gap) or max_gap < 0:
+            raise ValueError("--max-gap must be a finite number >= 0")
         iv_spec = parse_interval(interval)
         instances = discover_instances(instances_dir)
         src_inst = resolve_instance(src, instances=instances)
@@ -402,28 +428,37 @@ def harmonize_cmd(
 
         voiced_src = [n for n in src_notes if not n.get("is_breath_or_sibilant", False)]
         planned: list[dict[str, Any]] = []
-        grouped_ids: dict[int, list[int]] = defaultdict(list)
+        skipped_unaligned: list[int] = []
+        grouped_ids: dict[float, list[int]] = defaultdict(list)
 
         for dst_note in dst_notes:
             if dst_note.get("is_breath_or_sibilant", False):
                 continue
 
+            note_id = int(dst_note["id"])
             if same_instance:
                 matched_src = dst_note
             else:
-                matched_src = _align_source_note(dst_note, voiced_src)
+                matched_src = _align_source_note(dst_note, voiced_src, max_gap_sec=max_gap)
                 if matched_src is None:
+                    skipped_unaligned.append(note_id)
                     continue
 
             mid_sec = _note_midpoint(dst_note)
             active_chord = _active_chord_at(mid_sec, project, guide)
             src_midi = int(matched_src["midi_note"])
             dst_midi = int(dst_note["midi_note"])
+            src_cents = float(matched_src.get("cents_offset", 0.0))
+            dst_cents = float(dst_note.get("cents_offset", 0.0))
             harmony = compute_harmony_shift(src_midi, iv_spec, scale_obj, chord=active_chord)
-            delta = harmony.target_midi - dst_midi
 
-            note_id = int(dst_note["id"])
-            if delta != 0:
+            dst_exact = float(dst_midi) + dst_cents / 100.0
+            target_exact = float(harmony.target_midi) + (
+                src_cents / 100.0 if preserve_src_cents else 0.0
+            )
+            delta = round(target_exact - dst_exact, 4)
+
+            if abs(delta) > 1e-4:
                 grouped_ids[delta].append(note_id)
 
             planned.append(
@@ -433,9 +468,13 @@ def harmonize_cmd(
                     "start_sec": float(dst_note["start_sec"]),
                     "src_midi": src_midi,
                     "src_note": midi_to_note_name(src_midi),
+                    "src_cents": src_cents,
                     "dst_midi": dst_midi,
+                    "dst_note": midi_to_note_name(dst_midi),
+                    "dst_cents": dst_cents,
                     "target_midi": harmony.target_midi,
                     "target_note": midi_to_note_name(harmony.target_midi),
+                    "target_exact": target_exact,
                     "delta_semitones": delta,
                     "badge": harmony.badge,
                     "chord": active_chord.symbol if active_chord is not None else None,
@@ -451,7 +490,7 @@ def harmonize_cmd(
         if not dry_run and ops:
             with PitchNetClient(dst_inst.base_url) as dst_client:
                 api_response = dst_client.edit_notes(ops)
-    except (DiscoveryError, RppParseError, BridgeError, ValueError) as exc:
+    except (DiscoveryError, RppParseError, BridgeError, ValueError, KeyError, TypeError) as exc:
         _fail(ctx, exc, as_json)
         return
 
@@ -465,6 +504,7 @@ def harmonize_cmd(
             "interval": interval,
             "ops": ops,
             "notes": planned,
+            "skipped_unaligned": skipped_unaligned,
             "response": api_response,
         }
         click.echo(json.dumps(payload, indent=2))
@@ -477,10 +517,18 @@ def harmonize_cmd(
     )
     for item in planned:
         chord_label = f" [{item['chord']}]" if item["chord"] else ""
-        click.echo(
-            f"  note {item['dst_id']}: {item['src_note']} -> {item['target_note']} "
-            f"({item['badge']}, delta={item['delta_semitones']:+d}st){chord_label}"
-        )
+        if item["dst_midi"] != item["src_midi"]:
+            click.echo(
+                f"  note {item['dst_id']}: src={item['src_note']} dst={item['dst_note']} -> {item['target_note']} "
+                f"({item['badge']}, delta={item['delta_semitones']:+.4g}st){chord_label}"
+            )
+        else:
+            click.echo(
+                f"  note {item['dst_id']}: {item['src_note']} -> {item['target_note']} "
+                f"({item['badge']}, delta={item['delta_semitones']:+.4g}st){chord_label}"
+            )
+    if skipped_unaligned:
+        click.echo(f"Skipped {len(skipped_unaligned)} unaligned note(s): {skipped_unaligned}")
     if not ops:
         click.echo("No pitch changes needed.")
     elif api_response is not None:
@@ -493,8 +541,20 @@ def harmonize_cmd(
 
 @main.command("tighten")
 @click.option("--track", required=True, help="Track name or UUID prefix of the PitchNet instance.")
-@click.option("--center", type=float, default=80.0, show_default=True, help="Pitch center percentage (0..100).")
-@click.option("--drift", type=float, default=40.0, show_default=True, help="Pitch drift reduction percentage (0..100).")
+@click.option(
+    "--center",
+    type=click.FloatRange(0.0, 100.0),
+    default=80.0,
+    show_default=True,
+    help="Pitch center percentage (0..100).",
+)
+@click.option(
+    "--drift",
+    type=click.FloatRange(0.0, 100.0),
+    default=40.0,
+    show_default=True,
+    help="Pitch drift reduction percentage (0..100).",
+)
 @click.option("--scale", "scale_spec", default=None, help="Scale override (e.g. 'G major').")
 @click.option("--note-ids", "note_ids_raw", default=None, help="Comma-separated note IDs to quantize.")
 @click.option("--dry-run", is_flag=True, default=False, help="Preview payload without sending POST /notes/quantize.")
@@ -520,6 +580,8 @@ def tighten_cmd(
 ) -> None:
     """Batch-quantize pitch center and drift on a PitchNet instance."""
     try:
+        if not math.isfinite(center) or not math.isfinite(drift):
+            raise ValueError("--center and --drift must be finite numbers in 0..100")
         inst = resolve_instance(track, instances_dir)
         explicit_ids = _parse_note_ids_arg(note_ids_raw) if note_ids_raw is not None else None
 
@@ -552,7 +614,7 @@ def tighten_cmd(
             }
             api_response = (
                 None
-                if dry_run
+                if (dry_run or not target_ids)
                 else client.quantize_notes(
                     note_ids=target_ids,
                     scale_pcs=scale_pcs,
@@ -560,7 +622,7 @@ def tighten_cmd(
                     drift_pct=drift,
                 )
             )
-    except (DiscoveryError, BridgeError, ValueError) as exc:
+    except (DiscoveryError, BridgeError, ValueError, KeyError, TypeError) as exc:
         _fail(ctx, exc, as_json)
         return
 
@@ -568,12 +630,17 @@ def tighten_cmd(
         payload = {
             "ok": True,
             "dry_run": dry_run,
+            "skipped": not target_ids,
             "track": inst.track_name,
             "scale": scale_obj.name,
             "request": request_payload,
             "response": api_response,
         }
         click.echo(json.dumps(payload, indent=2))
+        return
+
+    if not target_ids:
+        click.echo("No eligible notes to tighten.")
         return
 
     mode = "DRY RUN" if dry_run else "APPLIED"

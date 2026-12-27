@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import math
 import os
-from dataclasses import dataclass
+import socket
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -85,6 +88,26 @@ def is_pid_alive(pid: int) -> bool:
     return True
 
 
+def probe_port_status(port: int, timeout: float = 0.15) -> str:
+    """Probe localhost TCP port: returns 'open', 'refused', or 'transient'."""
+    if not (1 <= port <= 65535):
+        return "refused"
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout):
+            return "open"
+    except ConnectionRefusedError:
+        return "refused"
+    except OSError as exc:
+        if exc.errno == errno.ECONNREFUSED:
+            return "refused"
+        return "transient"
+
+
+def is_port_reachable(port: int, timeout: float = 0.15) -> bool:
+    """Check whether a localhost TCP port is accepting connections."""
+    return probe_port_status(port, timeout=timeout) == "open"
+
+
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -96,6 +119,8 @@ def _is_number(value: Any) -> bool:
 def load_descriptor(path: Path) -> InstanceDescriptor | None:
     """Load and validate an instance descriptor JSON file, returning None if invalid."""
     try:
+        if path.is_symlink() or not path.is_file():
+            return None
         raw_text = path.read_text(encoding="utf-8")
         data = json.loads(raw_text)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
@@ -121,7 +146,7 @@ def load_descriptor(path: Path) -> InstanceDescriptor | None:
         return None
     if not isinstance(fmt, str):
         return None
-    if not _is_number(sample_rate) or float(sample_rate) <= 0:
+    if not _is_number(sample_rate) or not math.isfinite(float(sample_rate)) or float(sample_rate) <= 0:
         return None
 
     return InstanceDescriptor(
@@ -141,39 +166,70 @@ def discover_instances(
     *,
     include_stale: bool = False,
     prune_stale: bool = False,
+    probe_port: bool = True,
 ) -> list[InstanceDescriptor]:
-    """Discover PitchNet instance descriptors, filtering or pruning dead PIDs."""
+    """Discover PitchNet instance descriptors, filtering or pruning dead/unreachable instances."""
     dir_path = get_instances_dir(instances_dir)
     if not dir_path.is_dir():
         return []
 
     results: list[InstanceDescriptor] = []
     for json_path in sorted(dir_path.glob("*.json")):
+        if json_path.is_symlink() or not json_path.is_file():
+            continue
         desc = load_descriptor(json_path)
         if desc is None:
+            if prune_stale:
+                json_path.unlink(missing_ok=True)
             continue
+
         if not desc.alive:
             if prune_stale:
                 json_path.unlink(missing_ok=True)
             elif include_stale:
-                results.append(desc)
+                results.append(replace(desc, alive=False))
             continue
+
+        if probe_port:
+            port_status = probe_port_status(desc.port)
+            if port_status != "open":
+                if prune_stale and port_status == "refused":
+                    json_path.unlink(missing_ok=True)
+                elif include_stale:
+                    results.append(replace(desc, alive=False))
+                continue
+
         results.append(desc)
 
     results.sort(key=lambda item: (item.track_name.lower(), item.uuid))
     return results
 
 
-def prune_stale_descriptors(instances_dir: Path | str | None = None) -> list[Path]:
-    """Delete stale instance descriptor files and return the removed paths."""
+def prune_stale_descriptors(
+    instances_dir: Path | str | None = None,
+    *,
+    probe_port: bool = True,
+) -> list[Path]:
+    """Delete stale or corrupt instance descriptor files and return the removed paths."""
     dir_path = get_instances_dir(instances_dir)
     if not dir_path.is_dir():
         return []
 
     removed: list[Path] = []
     for json_path in sorted(dir_path.glob("*.json")):
+        if json_path.is_symlink() or not json_path.is_file():
+            continue
         desc = load_descriptor(json_path)
-        if desc is not None and not desc.alive:
+        if desc is None:
+            json_path.unlink(missing_ok=True)
+            removed.append(json_path)
+            continue
+        if not desc.alive:
+            json_path.unlink(missing_ok=True)
+            removed.append(json_path)
+            continue
+        # Only prune a live-PID descriptor when the port definitively refuses connections.
+        if probe_port and probe_port_status(desc.port) == "refused":
             json_path.unlink(missing_ok=True)
             removed.append(json_path)
     return removed
@@ -184,6 +240,7 @@ def resolve_instance(
     instances_dir: Path | str | None = None,
     *,
     instances: list[InstanceDescriptor] | None = None,
+    probe_port: bool = True,
 ) -> InstanceDescriptor:
     """Resolve a live PitchNet instance by track name (case-insensitive) or UUID prefix."""
     needle = identifier.strip()
@@ -193,7 +250,7 @@ def resolve_instance(
     candidates = (
         [inst for inst in instances if inst.alive]
         if instances is not None
-        else discover_instances(instances_dir)
+        else discover_instances(instances_dir, probe_port=probe_port)
     )
     if not candidates:
         raise InstanceNotFoundError(f"No live PitchNet instances found (looking for {identifier!r})")

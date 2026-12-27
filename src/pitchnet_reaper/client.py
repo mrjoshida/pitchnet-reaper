@@ -31,7 +31,7 @@ class PitchNetClient:
         self,
         base_url: str,
         *,
-        timeout: float = 5.0,
+        timeout: float = 10.0,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
@@ -39,6 +39,7 @@ class PitchNetClient:
             base_url=self.base_url,
             timeout=timeout,
             transport=transport,
+            trust_env=False,
         )
 
     def __enter__(self) -> PitchNetClient:

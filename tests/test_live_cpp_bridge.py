@@ -49,14 +49,14 @@ def test_cli_against_live_cpp_bridge(tmp_path: Path) -> None:
 
         runner = CliRunner()
 
-        # 1. pitchnet-reaper ls discovers both live C++ instances
+        # 1. pitchnet-reaper ls discovers all 4 live C++ instances
         ls_res = runner.invoke(
             main, ["ls", "--instances-dir", str(instances_dir), "--json"]
         )
         assert ls_res.exit_code == 0, ls_res.output
         ls_data = json.loads(ls_res.output)
         tracks = {inst["track_name"] for inst in ls_data["instances"]}
-        assert tracks == {"Lead Vox", "Harmony High"}
+        assert tracks == {"Lead Vox", "Harmony High", "Breath Only", "Chromatic Track"}
 
         # 2. pitchnet-reaper inspect reads live state + notes from C++ bridge
         insp_res = runner.invoke(
@@ -94,6 +94,7 @@ def test_cli_against_live_cpp_bridge(tmp_path: Path) -> None:
         assert harm_data["response"]["notes_modified"] == 3  # skips breath note #4
 
         # Verify Harmony High notes actually shifted in C++ Project: G4->B4 (71), A4->C5 (72), B4->D5 (74)
+        # and non-zero cents_offset landed accurately on exact target pitch (within 0.5 cents).
         after_harm = runner.invoke(
             main,
             ["inspect", "--track", "Harmony High", "--instances-dir", str(instances_dir), "--json"],
@@ -101,8 +102,78 @@ def test_cli_against_live_cpp_bridge(tmp_path: Path) -> None:
         assert after_harm.exit_code == 0, after_harm.output
         harm_notes = json.loads(after_harm.output)["notes"]
         assert [n["midi_note"] for n in harm_notes[:3]] == [71, 72, 74]
+        for note in harm_notes[:3]:
+            assert abs(note["cents_offset"]) < 0.5
 
-        # 4. pitchnet-reaper tighten pushes real POST /notes/quantize to Lead Vox
+        # 3b. pitchnet-reaper harmonize rejects non-heptatonic 'chromatic' scale (explicit & from /state)
+        chrom_res = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Lead Vox",
+                "--dst",
+                "Harmony High",
+                "--interval",
+                "3rd",
+                "--scale",
+                "chromatic",
+                "--instances-dir",
+                str(instances_dir),
+                "--json",
+            ],
+        )
+        assert chrom_res.exit_code == 1
+        assert "7-note scale" in json.loads(chrom_res.stderr)["error"]
+
+        chrom_state_res = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Chromatic Track",
+                "--dst",
+                "Chromatic Track",
+                "--interval",
+                "3rd",
+                "--instances-dir",
+                str(instances_dir),
+                "--json",
+            ],
+        )
+        assert chrom_state_res.exit_code == 1
+        assert "7-note scale" in json.loads(chrom_state_res.stderr)["error"]
+
+        # 3c. pitchnet-reaper tighten on an all-breath track MUST skip POST /notes/quantize
+        breath_tight = runner.invoke(
+            main,
+            [
+                "tighten",
+                "--track",
+                "Breath Only",
+                "--center",
+                "100",
+                "--drift",
+                "80",
+                "--instances-dir",
+                str(instances_dir),
+                "--json",
+            ],
+        )
+        assert breath_tight.exit_code == 0, breath_tight.output
+        breath_data = json.loads(breath_tight.output)
+        assert breath_data["skipped"] is True
+        assert breath_data["response"] is None
+
+        breath_after = runner.invoke(
+            main,
+            ["inspect", "--track", "Breath Only", "--instances-dir", str(instances_dir), "--json"],
+        )
+        assert breath_after.exit_code == 0, breath_after.output
+        for bnote in json.loads(breath_after.output)["notes"]:
+            assert abs(bnote["pitch_drift"] - 1.0) < 0.01
+
+        # 4. pitchnet-reaper tighten (with --note-ids omitted) targets only voiced notes (3, skipping breath #4)
         tight_res = runner.invoke(
             main,
             [
@@ -121,7 +192,23 @@ def test_cli_against_live_cpp_bridge(tmp_path: Path) -> None:
         assert tight_res.exit_code == 0, tight_res.output
         tight_data = json.loads(tight_res.output)
         assert tight_data["response"]["ok"] is True
+        assert tight_data["request"]["note_ids"] == [1, 2, 3]
         assert tight_data["response"]["notes_modified"] == 3
+
+        # Invalid out-of-range --center is rejected before hitting the bridge
+        bad_tight = runner.invoke(
+            main,
+            [
+                "tighten",
+                "--track",
+                "Lead Vox",
+                "--center",
+                "150",
+                "--instances-dir",
+                str(instances_dir),
+            ],
+        )
+        assert bad_tight.exit_code != 0
 
         after_tight = runner.invoke(
             main,

@@ -74,11 +74,18 @@ class _MockPitchNetServer:
                     modified_ids: set[int] = set()
                     for op in ops:
                         if op.get("type") == "move_pitch":
-                            delta = int(op["value"])
+                            delta = float(op["value"])
                             for nid in op["ids"]:
                                 for note in bridge_state.notes:
                                     if note["id"] == nid:
-                                        note["midi_note"] += delta
+                                        exact = (
+                                            float(note["midi_note"])
+                                            + float(note.get("cents_offset", 0.0)) / 100.0
+                                            + delta
+                                        )
+                                        new_midi = round(exact)
+                                        note["midi_note"] = new_midi
+                                        note["cents_offset"] = round((exact - new_midi) * 100.0, 4)
                                         modified_ids.add(nid)
                     self._send_json(
                         200,
@@ -91,11 +98,14 @@ class _MockPitchNetServer:
                     )
                 elif self.path == "/notes/quantize":
                     note_ids = payload.get("note_ids", [])
+                    target_count = (
+                        len(bridge_state.notes) if not note_ids else len(note_ids)
+                    )
                     self._send_json(
                         200,
                         {
                             "ok": True,
-                            "notes_modified": len(note_ids),
+                            "notes_modified": target_count,
                             "center_pct": float(payload.get("center_pct", 0.0)),
                             "drift_pct": float(payload.get("drift_pct", 0.0)),
                         },
@@ -377,9 +387,11 @@ def test_cli_ls_inspect_harmonize_and_tighten_e2e(
             body for method, path, body in harm_bridge.requests if method == "POST" and path == "/notes/edit"
         ]
         assert len(edit_posts) == 1
-        assert edit_posts[0] == {"ops": [{"type": "move_pitch", "ids": [10, 12], "value": 4}]}
+        assert edit_posts[0] == {"ops": [{"type": "move_pitch", "ids": [10, 12], "value": 4.085}]}
         assert harm_bridge.notes[0]["midi_note"] == 71  # B4
+        assert harm_bridge.notes[0]["cents_offset"] == pytest.approx(0.0)
         assert harm_bridge.notes[2]["midi_note"] == 68  # G#4 (chord-aware E7)
+        assert harm_bridge.notes[2]["cents_offset"] == pytest.approx(0.0)
 
         # 5. tighten sends exact POST /notes/quantize payload
         tight_res = runner.invoke(
@@ -443,7 +455,7 @@ def test_cli_ls_inspect_harmonize_and_tighten_e2e(
         )
         assert self_harm.exit_code == 0
         assert "[DRY RUN] Harmonize Lead Vox -> Lead Vox" in self_harm.output
-        assert "delta=-3st" in self_harm.output
+        assert "delta=-2.915st" in self_harm.output
 
         tight_dry = runner.invoke(
             main,
@@ -464,3 +476,208 @@ def test_cli_ls_inspect_harmonize_and_tighten_e2e(
         assert tight_dry_data["dry_run"] is True
         assert tight_dry_data["request"]["note_ids"] == [1, 3]
         assert tight_dry_data["response"] is None
+
+
+def test_cli_edge_cases_cents_gap_chromatic_and_tighten_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instances_dir = tmp_path / "instances"
+    instances_dir.mkdir()
+    runner = CliRunner()
+    monkeypatch.setenv("PITCHNET_IPC_DIR", str(instances_dir))
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+
+    src_note_1 = _make_note(1, 0.0, 0.5, 67)
+    src_note_1["cents_offset"] = 12.0
+    src_note_2 = _make_note(2, 1.0, 0.5, 67)
+    src_note_2["cents_offset"] = -15.0
+
+    src_bridge = MockBridgeState(
+        state={
+            "track_name": "Lead Vox",
+            "key": "",
+            "scale": "chromatic",
+            "bpm": 120.0,
+            "playhead_sec": 0.0,
+            "region_count": 1,
+        },
+        notes=[src_note_1, src_note_2],
+    )
+
+    dst_note_1 = _make_note(10, 0.0, 0.5, 66)
+    dst_note_1["cents_offset"] = 49.0  # 66.49
+    dst_note_2 = _make_note(11, 1.0, 0.5, 66)
+    dst_note_2["cents_offset"] = 51.0  # 66.51 (crosses 0.50 rounding boundary!)
+    dst_note_far = _make_note(12, 5.0, 0.5, 67)  # gap > 0.25s, must be skipped
+
+    dst_bridge = MockBridgeState(
+        state={
+            "track_name": "Harmony High",
+            "key": "G",
+            "scale": "major",
+            "bpm": 120.0,
+            "playhead_sec": 0.0,
+            "region_count": 1,
+        },
+        notes=[dst_note_1, dst_note_2, dst_note_far],
+    )
+
+    breath_bridge = MockBridgeState(
+        state={
+            "track_name": "Breath Only",
+            "key": "G",
+            "scale": "major",
+            "bpm": 120.0,
+            "playhead_sec": 0.0,
+            "region_count": 1,
+        },
+        notes=[_make_note(20, 0.1, 0.2, 60, breath=True)],
+    )
+
+    with (
+        _MockPitchNetServer(src_bridge) as src_srv,
+        _MockPitchNetServer(dst_bridge) as dst_srv,
+        _MockPitchNetServer(breath_bridge) as breath_srv,
+    ):
+        _write_instance_file(
+            instances_dir,
+            uuid="11111111-1111-1111-1111-111111111111",
+            port=src_srv.port,
+            track_name="Lead Vox",
+        )
+        _write_instance_file(
+            instances_dir,
+            uuid="22222222-2222-2222-2222-222222222222",
+            port=dst_srv.port,
+            track_name="Harmony High",
+        )
+        _write_instance_file(
+            instances_dir,
+            uuid="33333333-3333-3333-3333-333333333333",
+            port=breath_srv.port,
+            track_name="Breath Only",
+        )
+
+        # 1. harmonize rejects default 'chromatic' /state when no --scale is given
+        chrom_err = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Lead Vox",
+                "--dst",
+                "Harmony High",
+                "--interval",
+                "3rd",
+                "--json",
+            ],
+        )
+        assert chrom_err.exit_code == 1
+        chrom_payload = json.loads(chrom_err.stderr)
+        assert chrom_payload["ok"] is False
+        assert "7-note scale" in chrom_payload["error"]
+
+        # 2. harmonize with cents_offset 49.0 vs 51.0 both land cleanly on B4 (71.00) and skip distant note
+        harm_res = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Lead Vox",
+                "--dst",
+                "Harmony High",
+                "--interval",
+                "3rd",
+                "--scale",
+                "G major",
+                "--json",
+            ],
+        )
+        assert harm_res.exit_code == 0, harm_res.output
+        harm_data = json.loads(harm_res.output)
+        assert harm_data["skipped_unaligned"] == [12]
+        assert dst_bridge.notes[0]["midi_note"] == 71
+        assert dst_bridge.notes[0]["cents_offset"] == pytest.approx(0.0, abs=0.01)
+        assert dst_bridge.notes[1]["midi_note"] == 71
+        assert dst_bridge.notes[1]["cents_offset"] == pytest.approx(0.0, abs=0.01)
+        assert dst_bridge.notes[2]["midi_note"] == 67  # untouched
+
+        # 3. --preserve-src-cents carries source cents onto target pitch
+        pres_res = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Lead Vox",
+                "--dst",
+                "Harmony High",
+                "--interval",
+                "3rd",
+                "--scale",
+                "G major",
+                "--preserve-src-cents",
+                "--json",
+            ],
+        )
+        assert pres_res.exit_code == 0, pres_res.output
+        assert dst_bridge.notes[0]["midi_note"] == 71
+        assert dst_bridge.notes[0]["cents_offset"] == pytest.approx(12.0, abs=0.01)
+        assert dst_bridge.notes[1]["midi_note"] == 71
+        assert dst_bridge.notes[1]["cents_offset"] == pytest.approx(-15.0, abs=0.01)
+
+        # 4. tighten on all-breath track does NOT call POST /notes/quantize
+        breath_res = runner.invoke(
+            main,
+            ["tighten", "--track", "Breath Only", "--json"],
+        )
+        assert breath_res.exit_code == 0, breath_res.output
+        breath_data = json.loads(breath_res.output)
+        assert breath_data["skipped"] is True
+        assert breath_data["response"] is None
+        assert not any(
+            method == "POST" and path == "/notes/quantize"
+            for method, path, _ in breath_bridge.requests
+        )
+
+        # 5. tighten --center 500 and NaN values are rejected cleanly
+        bad_center = runner.invoke(
+            main,
+            ["tighten", "--track", "Breath Only", "--center", "500"],
+        )
+        assert bad_center.exit_code != 0
+
+        nan_center = runner.invoke(
+            main,
+            ["tighten", "--track", "Breath Only", "--center", "nan", "--json"],
+        )
+        assert nan_center.exit_code == 1
+
+        nan_gap = runner.invoke(
+            main,
+            [
+                "harmonize",
+                "--src",
+                "Lead Vox",
+                "--dst",
+                "Harmony High",
+                "--interval",
+                "3rd",
+                "--scale",
+                "G major",
+                "--max-gap",
+                "nan",
+                "--json",
+            ],
+        )
+        assert nan_gap.exit_code == 1
+
+        # 6. inspect --chords error handling returns clean JSON error
+        bad_chords = tmp_path / "bad_chords.json"
+        bad_chords.write_text("{broken json", encoding="utf-8")
+        insp_err = runner.invoke(
+            main,
+            ["inspect", "--track", "Harmony High", "--chords", str(bad_chords), "--json"],
+        )
+        assert insp_err.exit_code == 1
+        insp_payload = json.loads(insp_err.stderr)
+        assert insp_payload["ok"] is False

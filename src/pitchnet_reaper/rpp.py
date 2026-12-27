@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import shlex
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -46,6 +46,30 @@ class RppMarker:
         return self.chord is not None
 
 
+@dataclass(frozen=True)
+class TempoPoint:
+    """REAPER <TEMPOENVEX> tempo envelope point."""
+
+    pos_sec: float
+    bpm: float
+    shape: int = 1
+
+
+@dataclass(frozen=True)
+class RppRegion:
+    """REAPER timeline region (paired MARKER lines with flags & 1)."""
+
+    region_id: int
+    start_sec: float
+    end_sec: float
+    name: str
+    chord: Chord | None = None
+
+    @property
+    def is_chord(self) -> bool:
+        return self.chord is not None
+
+
 @dataclass
 class RppTrack:
     """REAPER project track with 1-based index, name, and MIDI notes."""
@@ -64,11 +88,102 @@ class RppProject:
     time_sig_den: int = 4
     tracks: list[RppTrack] = field(default_factory=list)
     markers: list[RppMarker] = field(default_factory=list)
+    regions: list[RppRegion] = field(default_factory=list)
+    tempo_points: list[TempoPoint] = field(default_factory=list)
 
     @property
     def chord_markers(self) -> list[RppMarker]:
         """Return all timeline markers that represent valid chord symbols."""
         return [m for m in self.markers if m.is_chord]
+
+    def _sorted_tempo_points(self) -> list[TempoPoint]:
+        return sorted(self.tempo_points, key=lambda p: p.pos_sec)
+
+    def bpm_at(self, sec: float) -> float:
+        """Return the project BPM at a given timeline timestamp in seconds."""
+        pts = self._sorted_tempo_points()
+        if not pts:
+            return self.tempo if self.tempo > 0 else 120.0
+        if sec <= pts[0].pos_sec:
+            return pts[0].bpm
+        for i in range(len(pts) - 1):
+            p0, p1 = pts[i], pts[i + 1]
+            if sec < p1.pos_sec:
+                dt = p1.pos_sec - p0.pos_sec
+                if p0.shape == 0 and dt > 0:
+                    slope = (p1.bpm - p0.bpm) / dt
+                    return p0.bpm + slope * (sec - p0.pos_sec)
+                return p0.bpm
+        return pts[-1].bpm
+
+    def sec_to_qn(self, sec: float) -> float:
+        """Convert timeline seconds to quarter notes (beats) using tempo_points."""
+        pts = self._sorted_tempo_points()
+        if not pts:
+            bpm = self.tempo if self.tempo > 0 else 120.0
+            return sec * bpm / 60.0
+
+        p_first = pts[0]
+        if sec <= p_first.pos_sec:
+            return sec * p_first.bpm / 60.0
+
+        cur_qn = p_first.pos_sec * p_first.bpm / 60.0
+        for i in range(len(pts) - 1):
+            p0, p1 = pts[i], pts[i + 1]
+            dt = p1.pos_sec - p0.pos_sec
+            if dt <= 0:
+                continue
+            if sec <= p1.pos_sec:
+                t = sec - p0.pos_sec
+                if p0.shape == 0:
+                    slope = (p1.bpm - p0.bpm) / dt
+                    dqn = (p0.bpm * t + 0.5 * slope * t * t) / 60.0
+                else:
+                    dqn = (p0.bpm * t) / 60.0
+                return cur_qn + dqn
+            if p0.shape == 0:
+                cur_qn += 0.5 * (p0.bpm + p1.bpm) * dt / 60.0
+            else:
+                cur_qn += p0.bpm * dt / 60.0
+
+        return cur_qn + (pts[-1].bpm * (sec - pts[-1].pos_sec)) / 60.0
+
+    def qn_to_sec(self, qn: float) -> float:
+        """Convert quarter notes (beats) to timeline seconds using tempo_points."""
+        pts = self._sorted_tempo_points()
+        if not pts:
+            bpm = self.tempo if self.tempo > 0 else 120.0
+            return qn * 60.0 / bpm
+
+        p_first = pts[0]
+        cur_qn = p_first.pos_sec * p_first.bpm / 60.0
+        if qn <= cur_qn:
+            return qn * 60.0 / p_first.bpm
+
+        for i in range(len(pts) - 1):
+            p0, p1 = pts[i], pts[i + 1]
+            dt = p1.pos_sec - p0.pos_sec
+            if dt <= 0:
+                continue
+            if p0.shape == 0:
+                dqn_seg = 0.5 * (p0.bpm + p1.bpm) * dt / 60.0
+            else:
+                dqn_seg = p0.bpm * dt / 60.0
+            if qn <= cur_qn + dqn_seg:
+                rem_qn = qn - cur_qn
+                if p0.shape == 0:
+                    slope = (p1.bpm - p0.bpm) / dt
+                    if abs(slope) < 1e-12:
+                        t = 60.0 * rem_qn / p0.bpm
+                    else:
+                        disc = max(0.0, p0.bpm * p0.bpm + 120.0 * slope * rem_qn)
+                        t = (-p0.bpm + math.sqrt(disc)) / slope
+                else:
+                    t = 60.0 * rem_qn / p0.bpm
+                return p0.pos_sec + t
+            cur_qn += dqn_seg
+
+        return pts[-1].pos_sec + 60.0 * (qn - cur_qn) / pts[-1].bpm
 
     def find_track(self, name: str) -> RppTrack | None:
         """Find a REAPER track by case-insensitive name."""
@@ -81,15 +196,31 @@ class RppProject:
         return None
 
     def chord_at(self, time_sec: float) -> RppMarker | None:
-        """Return the active chord marker at or immediately before time_sec."""
-        chords = sorted(self.chord_markers, key=lambda m: m.pos_sec)
-        active: RppMarker | None = None
-        for marker in chords:
-            if marker.pos_sec <= time_sec + 1e-6:
-                active = marker
-            else:
-                break
-        return active
+        """Return the active chord marker or region at or immediately before time_sec."""
+        best_start = float("-inf")
+        best_marker: RppMarker | None = None
+
+        for marker in self.chord_markers:
+            if marker.pos_sec <= time_sec + 1e-6 and marker.pos_sec >= best_start:
+                best_start = marker.pos_sec
+                best_marker = marker
+
+        for region in self.regions:
+            if (
+                region.chord is not None
+                and region.start_sec <= time_sec + 1e-6
+                and time_sec < region.end_sec - 1e-6
+                and region.start_sec >= best_start
+            ):
+                best_start = region.start_sec
+                best_marker = RppMarker(
+                    marker_id=region.region_id,
+                    pos_sec=region.start_sec,
+                    name=region.name,
+                    chord=region.chord,
+                )
+
+        return best_marker
 
     def midi_notes_at(
         self,
@@ -148,15 +279,31 @@ class ChordGuide:
 
 
 def _tokenize_rpp_line(line: str) -> list[str]:
-    """Tokenize a single REAPER .rpp line, preserving quoted strings."""
-    try:
-        lexer = shlex.shlex(line, posix=True)
-        lexer.whitespace_split = True
-        lexer.quotes = "\"'`"
-        lexer.commenters = ""
-        return list(lexer)
-    except ValueError:
-        return line.split()
+    """Tokenize a single REAPER .rpp line without POSIX backslash escaping."""
+    tokens: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        while i < n and line[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        ch = line[i]
+        if ch in ('"', "'", "`"):
+            quote = ch
+            i += 1
+            start = i
+            while i < n and line[i] != quote:
+                i += 1
+            tokens.append(line[start:i])
+            if i < n and line[i] == quote:
+                i += 1
+        else:
+            start = i
+            while i < n and not line[i].isspace():
+                i += 1
+            tokens.append(line[start:i])
+    return tokens
 
 
 def _parse_marker_chord(name: str) -> Chord | None:
@@ -165,66 +312,95 @@ def _parse_marker_chord(name: str) -> Chord | None:
     if not text:
         return None
     if text.lower().startswith("chord:"):
-        text = text.split(":", 1)[1].strip()
-    elif text.startswith("[") and text.endswith("]"):
-        text = text[1:-1].strip()
-    return try_parse_chord(text)
+        return try_parse_chord(text.split(":", 1)[1].strip(), strict_markers=False)
+    if text.startswith("[") and text.endswith("]"):
+        return try_parse_chord(text[1:-1].strip(), strict_markers=False)
+    return try_parse_chord(text, strict_markers=True)
+
+
+@dataclass
+class _MidiTakeState:
+    soffs_sec: float = 0.0
+    playrate: float = 1.0
+    ppq: int = 960
+    cum_ticks: int = 0
+    source_length_ticks: int = 0
+    has_midi: bool = False
+    active_notes: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)
+    raw_notes_ticks: list[tuple[int, int, int, int, int]] = field(default_factory=list)
 
 
 @dataclass
 class _MidiItemState:
     position_sec: float = 0.0
     length_sec: float = 0.0
-    soffs_sec: float = 0.0
-    playrate: float = 1.0
-    ppq: int = 960
-    cum_ticks: int = 0
-    active_notes: dict[tuple[int, int], tuple[float, int]] = field(default_factory=dict)
-    completed_notes: list[tuple[int, int, int, float, float]] = field(default_factory=list)
+    loop: bool = True
+    takes: list[_MidiTakeState] = field(default_factory=lambda: [_MidiTakeState()])
+    selected_take_idx: int = 0
+    current_take_idx: int = 0
 
 
-def _ticks_to_timeline_sec(
-    cum_ticks: int,
-    item: _MidiItemState,
-    tempo: float,
-) -> float:
-    bpm = tempo if tempo > 0 else 120.0
-    playrate = item.playrate if item.playrate > 0 else 1.0
-    ppq = item.ppq if item.ppq > 0 else 960
-    raw_sec = (cum_ticks / ppq) * (60.0 / bpm)
-    return item.position_sec + (raw_sec - item.soffs_sec) / playrate
+def _finalize_midi_item(item: _MidiItemState, track: RppTrack, project: RppProject) -> None:
+    if not (0 <= item.selected_take_idx < len(item.takes)):
+        return
+    take = item.takes[item.selected_take_idx]
+    if not take.has_midi:
+        return
 
+    ppq = take.ppq if take.ppq > 0 else 960
+    playrate = take.playrate if take.playrate > 0 else 1.0
+    item_end_sec = item.position_sec + item.length_sec if item.length_sec > 0 else None
 
-def _finalize_midi_item(item: _MidiItemState, track: RppTrack) -> None:
-    item_end = item.position_sec + item.length_sec if item.length_sec > 0 else None
-    for (channel, pitch), (start_sec, vel) in item.active_notes.items():
-        end_sec = item_end if item_end is not None and item_end > start_sec else start_sec + 0.1
-        item.completed_notes.append((pitch, vel, channel, start_sec, end_sec - start_sec))
-    item.active_notes.clear()
+    for (channel, pitch), (start_tick, vel) in take.active_notes.items():
+        end_tick = max(take.source_length_ticks, start_tick + ppq // 4)
+        take.raw_notes_ticks.append((pitch, vel, channel, start_tick, end_tick))
+    take.active_notes.clear()
 
-    for pitch, vel, channel, start_sec, dur_sec in item.completed_notes:
-        if dur_sec <= 0:
-            continue
-        if item_end is not None:
-            if start_sec >= item_end or (start_sec + dur_sec) <= item.position_sec:
+    item_start_qn = project.sec_to_qn(item.position_sec)
+    local_bpm = project.bpm_at(item.position_sec)
+    soffs_qn = take.soffs_sec * local_bpm / 60.0
+
+    def _tick_to_sec(tick: int) -> float:
+        raw_qn = tick / ppq
+        timeline_qn = item_start_qn + (raw_qn - soffs_qn) / playrate
+        return project.qn_to_sec(timeline_qn)
+
+    if item.loop and item_end_sec is not None and take.source_length_ticks > 0:
+        loop_iterations = 10000
+    else:
+        loop_iterations = 1
+
+    for k in range(loop_iterations):
+        loop_offset_ticks = k * take.source_length_ticks
+        if k > 0 and item_end_sec is not None and _tick_to_sec(loop_offset_ticks) >= item_end_sec - 1e-9:
+            break
+        for pitch, vel, channel, start_tick, end_tick in take.raw_notes_ticks:
+            start_sec = _tick_to_sec(start_tick + loop_offset_ticks)
+            end_sec = _tick_to_sec(end_tick + loop_offset_ticks)
+            if end_sec <= start_sec:
                 continue
-            clipped_start = max(start_sec, item.position_sec)
-            clipped_end = min(start_sec + dur_sec, item_end)
+            if item_end_sec is not None:
+                if start_sec >= item_end_sec or end_sec <= item.position_sec:
+                    continue
+                clipped_start = max(start_sec, item.position_sec)
+                clipped_end = min(end_sec, item_end_sec)
+            else:
+                clipped_start = start_sec
+                clipped_end = end_sec
             dur_sec = clipped_end - clipped_start
-            start_sec = clipped_start
-            if dur_sec <= 0:
+            if dur_sec <= 1e-9:
                 continue
-        track.midi_notes.append(
-            MidiNote(
-                pitch=pitch,
-                velocity=vel,
-                channel=channel,
-                start_sec=start_sec,
-                duration_sec=dur_sec,
-                track_index=track.index,
-                track_name=track.name,
+            track.midi_notes.append(
+                MidiNote(
+                    pitch=pitch,
+                    velocity=vel,
+                    channel=channel,
+                    start_sec=clipped_start,
+                    duration_sec=dur_sec,
+                    track_index=track.index,
+                    track_name=track.name,
+                )
             )
-        )
 
 
 def parse_rpp_text(content: str) -> RppProject:
@@ -234,6 +410,7 @@ def parse_rpp_text(content: str) -> RppProject:
     current_track: RppTrack | None = None
     current_item: _MidiItemState | None = None
     in_midi_source = False
+    open_regions: dict[int, tuple[float, str]] = {}
 
     for raw_line in content.splitlines():
         stripped = raw_line.strip()
@@ -243,25 +420,51 @@ def parse_rpp_text(content: str) -> RppProject:
         if stripped.startswith("<"):
             tokens = _tokenize_rpp_line(stripped[1:])
             tag = tokens[0].upper() if tokens else ""
-            chunk_stack.append(tag)
-            if tag == "TRACK" and len(chunk_stack) == 2:
+            parent_tag = chunk_stack[-1] if chunk_stack else ""
+            if tag == "TRACK" and len(chunk_stack) == 1 and parent_tag == "REAPER_PROJECT":
                 current_track = RppTrack(index=len(project.tracks) + 1)
                 project.tracks.append(current_track)
-            elif tag == "ITEM" and current_track is not None:
+            elif tag == "ITEM" and current_track is not None and parent_tag == "TRACK":
                 current_item = _MidiItemState()
-            elif tag == "SOURCE" and len(tokens) >= 2 and tokens[1].upper() == "MIDI":
-                if current_item is not None:
-                    in_midi_source = True
+            elif (
+                tag == "SOURCE"
+                and len(tokens) >= 2
+                and tokens[1].upper() == "MIDI"
+                and current_item is not None
+                and parent_tag == "ITEM"
+            ):
+                in_midi_source = True
+                take = current_item.takes[current_item.current_take_idx]
+                take.cum_ticks = 0
+                take.active_notes.clear()
+                take.raw_notes_ticks.clear()
+                take.source_length_ticks = 0
+                take.has_midi = True
+            elif (
+                in_midi_source
+                and parent_tag == "SOURCE"
+                and tag in ("X", "XM")
+                and current_item is not None
+                and len(tokens) >= 2
+            ):
+                try:
+                    current_item.takes[current_item.current_take_idx].cum_ticks += int(tokens[1])
+                except ValueError:
+                    pass
+            chunk_stack.append(tag)
             continue
 
         if stripped == ">":
             if not chunk_stack:
                 continue
             closed = chunk_stack.pop()
-            if closed == "SOURCE" and in_midi_source:
+            if closed == "SOURCE" and in_midi_source and current_item is not None:
+                take = current_item.takes[current_item.current_take_idx]
+                if take.source_length_ticks == 0:
+                    take.source_length_ticks = take.cum_ticks
                 in_midi_source = False
             elif closed == "ITEM" and current_item is not None and current_track is not None:
-                _finalize_midi_item(current_item, current_track)
+                _finalize_midi_item(current_item, current_track, project)
                 current_item = None
             elif closed == "TRACK" and len(chunk_stack) == 1:
                 current_track = None
@@ -290,14 +493,50 @@ def parse_rpp_text(content: str) -> RppProject:
                     name = tokens[3]
                 except ValueError:
                     continue
-                project.markers.append(
-                    RppMarker(
-                        marker_id=marker_id,
-                        pos_sec=pos_sec,
-                        name=name,
-                        chord=_parse_marker_chord(name),
+                flags = 0
+                if len(tokens) >= 5:
+                    try:
+                        flags = int(tokens[4])
+                    except ValueError:
+                        flags = 0
+                if flags & 1:
+                    if marker_id in open_regions:
+                        start_sec, start_name = open_regions.pop(marker_id)
+                        r_start = min(start_sec, pos_sec)
+                        r_end = max(start_sec, pos_sec)
+                        project.regions.append(
+                            RppRegion(
+                                region_id=marker_id,
+                                start_sec=r_start,
+                                end_sec=r_end,
+                                name=start_name,
+                                chord=_parse_marker_chord(start_name),
+                            )
+                        )
+                    else:
+                        open_regions[marker_id] = (pos_sec, name)
+                else:
+                    project.markers.append(
+                        RppMarker(
+                            marker_id=marker_id,
+                            pos_sec=pos_sec,
+                            name=name,
+                            chord=_parse_marker_chord(name),
+                        )
                     )
-                )
+            continue
+
+        # Tempo envelope (<TEMPOENVEX> directly under <REAPER_PROJECT>)
+        if len(chunk_stack) == 2 and chunk_stack[0] == "REAPER_PROJECT" and chunk_stack[1] == "TEMPOENVEX":
+            if key_upper == "PT" and len(tokens) >= 3:
+                try:
+                    pos_sec = float(tokens[1])
+                    bpm = float(tokens[2])
+                    shape = int(tokens[3]) if len(tokens) >= 4 else 1
+                except ValueError:
+                    continue
+                if math.isfinite(pos_sec) and math.isfinite(bpm) and bpm > 0:
+                    project.tempo_points.append(TempoPoint(pos_sec=pos_sec, bpm=bpm, shape=shape))
             continue
 
         # Track properties (directly under <TRACK>)
@@ -318,25 +557,51 @@ def parse_rpp_text(content: str) -> RppProject:
                     current_item.length_sec = float(tokens[1])
                 except ValueError:
                     pass
+            elif key_upper == "LOOP" and len(tokens) >= 2:
+                try:
+                    current_item.loop = int(tokens[1]) != 0
+                except ValueError:
+                    pass
+            elif key_upper == "TAKE":
+                new_take = _MidiTakeState()
+                current_item.takes.append(new_take)
+                current_item.current_take_idx = len(current_item.takes) - 1
+                if "SEL" in [t.upper() for t in tokens[1:]]:
+                    current_item.selected_take_idx = current_item.current_take_idx
             elif key_upper == "SOFFS" and len(tokens) >= 2:
                 try:
-                    current_item.soffs_sec = float(tokens[1])
+                    current_item.takes[current_item.current_take_idx].soffs_sec = float(tokens[1])
                 except ValueError:
                     pass
             elif key_upper == "PLAYRATE" and len(tokens) >= 2:
                 try:
-                    current_item.playrate = float(tokens[1])
+                    current_item.takes[current_item.current_take_idx].playrate = float(tokens[1])
                 except ValueError:
                     pass
             continue
 
-        # MIDI events inside <SOURCE MIDI>
-        if in_midi_source and current_item is not None and current_track is not None:
+        # MIDI events directly inside <SOURCE MIDI> (nested chunks like <X> are ignored)
+        if (
+            in_midi_source
+            and current_item is not None
+            and current_track is not None
+            and chunk_stack
+            and chunk_stack[-1] == "SOURCE"
+        ):
+            take = current_item.takes[current_item.current_take_idx]
             if key_upper == "HASDATA" and len(tokens) >= 3:
                 try:
-                    current_item.ppq = int(tokens[2])
+                    ppq_val = int(tokens[2])
+                    if ppq_val > 0:
+                        take.ppq = ppq_val
                 except ValueError:
                     pass
+            elif key.lower() == "em" and len(tokens) >= 2:
+                try:
+                    delta_ticks = int(tokens[1])
+                except ValueError:
+                    continue
+                take.cum_ticks += delta_ticks
             elif key in ("E", "e") and len(tokens) >= 4:
                 try:
                     delta_ticks = int(tokens[1])
@@ -346,30 +611,42 @@ def parse_rpp_text(content: str) -> RppProject:
                 except ValueError:
                     continue
 
-                current_item.cum_ticks += delta_ticks
-                ev_sec = _ticks_to_timeline_sec(
-                    current_item.cum_ticks, current_item, project.tempo
-                )
+                take.cum_ticks += delta_ticks
                 msg_type = status & 0xF0
                 channel = status & 0x0F
 
-                if msg_type == 0x90 and data2 > 0:
+                if msg_type == 0xB0 and data1 == 0x7B:
+                    take.source_length_ticks = max(take.source_length_ticks, take.cum_ticks)
+                elif msg_type == 0x90 and data2 > 0:
                     key_note = (channel, data1)
-                    if key_note in current_item.active_notes:
-                        prev_start, prev_vel = current_item.active_notes.pop(key_note)
-                        current_item.completed_notes.append(
-                            (data1, prev_vel, channel, prev_start, max(0.0, ev_sec - prev_start))
+                    if key_note in take.active_notes:
+                        prev_tick, prev_vel = take.active_notes.pop(key_note)
+                        take.raw_notes_ticks.append(
+                            (data1, prev_vel, channel, prev_tick, take.cum_ticks)
                         )
-                    current_item.active_notes[key_note] = (ev_sec, data2)
+                    take.active_notes[key_note] = (take.cum_ticks, data2)
                 elif msg_type == 0x80 or (msg_type == 0x90 and data2 == 0):
                     key_note = (channel, data1)
-                    if key_note in current_item.active_notes:
-                        start_sec, vel = current_item.active_notes.pop(key_note)
-                        current_item.completed_notes.append(
-                            (data1, vel, channel, start_sec, max(0.0, ev_sec - start_sec))
+                    if key_note in take.active_notes:
+                        start_tick, vel = take.active_notes.pop(key_note)
+                        take.raw_notes_ticks.append(
+                            (data1, vel, channel, start_tick, take.cum_ticks)
                         )
 
+    for marker_id, (start_sec, start_name) in open_regions.items():
+        project.regions.append(
+            RppRegion(
+                region_id=marker_id,
+                start_sec=start_sec,
+                end_sec=float("inf"),
+                name=start_name,
+                chord=_parse_marker_chord(start_name),
+            )
+        )
+
     project.markers.sort(key=lambda m: (m.pos_sec, m.marker_id))
+    project.regions.sort(key=lambda r: (r.start_sec, r.region_id))
+    project.tempo_points.sort(key=lambda p: p.pos_sec)
     return project
 
 
@@ -398,22 +675,38 @@ def load_chords_json(path: Path | str) -> ChordGuide:
     elif isinstance(data, dict):
         raw_chords = data.get("chords", [])
         raw_notes = data.get("guide_notes", [])
-        if isinstance(data.get("scale"), str):
+        if "scale" in data and data["scale"] is not None:
+            if not isinstance(data["scale"], str):
+                raise RppParseError(f"'scale' field must be a string in {file_path}")
             guide.scale = data["scale"]
-        if isinstance(data.get("bpm"), (int, float)) and not isinstance(data.get("bpm"), bool):
-            guide.bpm = float(data["bpm"])
+        if "bpm" in data and data["bpm"] is not None:
+            bpm_raw = data["bpm"]
+            if (
+                not isinstance(bpm_raw, (int, float))
+                or isinstance(bpm_raw, bool)
+                or not math.isfinite(float(bpm_raw))
+                or float(bpm_raw) <= 0
+            ):
+                raise RppParseError(f"'bpm' field must be a positive finite number in {file_path}")
+            guide.bpm = float(bpm_raw)
     else:
         raise RppParseError(f"Chord JSON root must be a list or object: {file_path}")
 
     if not isinstance(raw_chords, list):
         raise RppParseError(f"'chords' field must be a list in {file_path}")
+    if not isinstance(raw_notes, list):
+        raise RppParseError(f"'guide_notes' field must be a list in {file_path}")
 
     for item in raw_chords:
         if not isinstance(item, dict):
             raise RppParseError(f"Chord entry must be an object in {file_path}")
         time_val = item.get("time_sec", item.get("start_sec", item.get("time")))
         symbol = item.get("chord", item.get("symbol", item.get("name")))
-        if not isinstance(time_val, (int, float)) or isinstance(time_val, bool):
+        if (
+            not isinstance(time_val, (int, float))
+            or isinstance(time_val, bool)
+            or not math.isfinite(float(time_val))
+        ):
             raise RppParseError(f"Invalid chord timestamp in {file_path}: {item!r}")
         if not isinstance(symbol, str) or not symbol.strip():
             raise RppParseError(f"Invalid chord symbol in {file_path}: {item!r}")
@@ -422,25 +715,51 @@ def load_chords_json(path: Path | str) -> ChordGuide:
             raise RppParseError(f"Unrecognized chord symbol {symbol!r} in {file_path}")
         guide.chords.append(ChordEvent(time_sec=float(time_val), chord=chord_obj))
 
-    if isinstance(raw_notes, list):
-        for note_item in raw_notes:
-            if not isinstance(note_item, dict):
-                continue
-            start_val = note_item.get("time_sec", note_item.get("start_sec", 0.0))
-            dur_val = note_item.get("duration_sec", 0.5)
-            pitch_val = note_item.get("midi_note", note_item.get("pitch"))
-            if isinstance(pitch_val, int) and not isinstance(pitch_val, bool):
-                guide.guide_notes.append(
-                    MidiNote(
-                        pitch=pitch_val,
-                        velocity=int(note_item.get("velocity", 100)),
-                        channel=int(note_item.get("channel", 0)),
-                        start_sec=float(start_val),
-                        duration_sec=float(dur_val),
-                        track_index=0,
-                        track_name=str(note_item.get("track_name", "Guide")),
-                    )
-                )
+    for note_item in raw_notes:
+        if not isinstance(note_item, dict):
+            raise RppParseError(f"guide_notes entry must be an object in {file_path}: {note_item!r}")
+        start_val = note_item.get("time_sec", note_item.get("start_sec", 0.0))
+        dur_val = note_item.get("duration_sec", 0.5)
+        pitch_val = note_item.get("midi_note", note_item.get("pitch"))
+        if not isinstance(pitch_val, int) or isinstance(pitch_val, bool) or not (0 <= pitch_val <= 127):
+            raise RppParseError(
+                f"Invalid midi_note/pitch in guide_notes entry in {file_path}: {note_item!r}"
+            )
+        try:
+            if (
+                isinstance(start_val, bool)
+                or isinstance(dur_val, bool)
+                or not isinstance(start_val, (int, float))
+                or not isinstance(dur_val, (int, float))
+            ):
+                raise TypeError("timing fields must be numeric")
+            vel_raw = note_item.get("velocity", 100)
+            chan_raw = note_item.get("channel", 0)
+            if not isinstance(vel_raw, int) or isinstance(vel_raw, bool) or not (0 <= vel_raw <= 127):
+                raise ValueError("velocity must be an integer in 0..127")
+            if not isinstance(chan_raw, int) or isinstance(chan_raw, bool) or not (0 <= chan_raw <= 15):
+                raise ValueError("channel must be an integer in 0..15")
+            start_sec = float(start_val)
+            dur_sec = float(dur_val)
+        except (ValueError, TypeError) as exc:
+            raise RppParseError(
+                f"Invalid guide_notes entry in {file_path}: {note_item!r}"
+            ) from exc
+        if not math.isfinite(start_sec) or not math.isfinite(dur_sec) or dur_sec < 0:
+            raise RppParseError(
+                f"Non-finite or negative timing in guide_notes entry in {file_path}: {note_item!r}"
+            )
+        guide.guide_notes.append(
+            MidiNote(
+                pitch=pitch_val,
+                velocity=vel_raw,
+                channel=chan_raw,
+                start_sec=start_sec,
+                duration_sec=dur_sec,
+                track_index=0,
+                track_name=str(note_item.get("track_name", "Guide")),
+            )
+        )
 
     guide.chords.sort(key=lambda c: c.time_sec)
     guide.guide_notes.sort(key=lambda n: (n.start_sec, n.pitch))

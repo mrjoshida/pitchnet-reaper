@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from pitchnet_reaper.discovery import (
     discover_instances,
     get_instances_dir,
     is_pid_alive,
+    is_port_reachable,
     load_descriptor,
     match_instances_to_rpp,
     prune_stale_descriptors,
@@ -109,6 +111,20 @@ def test_load_descriptor_rejects_malformed_and_invalid_schemas(tmp_path: Path) -
     )
     assert load_descriptor(bad_port) is None
 
+    nan_sr = tmp_path / "nan_sr.json"
+    nan_sr.write_text(
+        '{"uuid": "abc", "pid": 123, "port": 50000, "track_name": "Vox", "format": "VST3", "sample_rate": NaN}',
+        encoding="utf-8",
+    )
+    assert load_descriptor(nan_sr) is None
+
+    inf_sr = tmp_path / "inf_sr.json"
+    inf_sr.write_text(
+        '{"uuid": "abc", "pid": 123, "port": 50000, "track_name": "Vox", "format": "VST3", "sample_rate": Infinity}',
+        encoding="utf-8",
+    )
+    assert load_descriptor(inf_sr) is None
+
 
 def test_discover_filters_and_prunes_stale_descriptors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -119,6 +135,10 @@ def test_discover_filters_and_prunes_stale_descriptors(
     monkeypatch.setattr(
         "pitchnet_reaper.discovery.is_pid_alive",
         lambda pid: pid == live_pid,
+    )
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.probe_port_status",
+        lambda port, timeout=0.15: "open" if port == 54321 else "refused",
     )
 
     live_file = _write_descriptor(
@@ -137,7 +157,8 @@ def test_discover_filters_and_prunes_stale_descriptors(
         port=54322,
         track_name="Old Vox",
     )
-    (tmp_path / "corrupt.json").write_text("{broken", encoding="utf-8")
+    corrupt_file = tmp_path / "corrupt.json"
+    corrupt_file.write_text("{broken", encoding="utf-8")
 
     live_only = discover_instances(tmp_path)
     assert [inst.track_name for inst in live_only] == ["Lead Vox"]
@@ -147,9 +168,87 @@ def test_discover_filters_and_prunes_stale_descriptors(
     assert len(with_stale) == 2
 
     removed = prune_stale_descriptors(tmp_path)
-    assert removed == [dead_file]
+    assert removed == [dead_file, corrupt_file]
     assert not dead_file.exists()
+    assert not corrupt_file.exists()
     assert live_file.exists()
+
+
+def test_discover_excludes_and_prunes_zombie_closed_port_descriptors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live_pid = os.getpid()
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.probe_port_status",
+        lambda port, timeout=0.15: "open" if port == 54321 else "refused",
+    )
+
+    live_file = _write_descriptor(
+        tmp_path,
+        "live.json",
+        uuid="11111111-0000-0000-0000-000000000001",
+        pid=live_pid,
+        port=54321,
+        track_name="Lead Vox",
+    )
+    zombie_file = _write_descriptor(
+        tmp_path,
+        "zombie.json",
+        uuid="22222222-0000-0000-0000-000000000002",
+        pid=live_pid,
+        port=59998,
+        track_name="Zombie Vox",
+    )
+    corrupt_file = tmp_path / "corrupt.json"
+    corrupt_file.write_text("not json", encoding="utf-8")
+
+    live_only = discover_instances(tmp_path)
+    assert [inst.track_name for inst in live_only] == ["Lead Vox"]
+
+    with_stale = discover_instances(tmp_path, include_stale=True)
+    by_name = {inst.track_name: inst for inst in with_stale}
+    assert by_name["Lead Vox"].alive is True
+    assert by_name["Zombie Vox"].alive is False
+
+    pruned_via_discover = discover_instances(tmp_path, prune_stale=True)
+    assert [inst.track_name for inst in pruned_via_discover] == ["Lead Vox"]
+    assert live_file.exists()
+    assert not zombie_file.exists()
+    assert not corrupt_file.exists()
+    assert is_port_reachable(0) is False
+
+
+def test_transient_port_timeout_does_not_unlink_live_descriptor_and_dir_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live_pid = os.getpid()
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.probe_port_status",
+        lambda port, timeout=0.15: "transient",
+    )
+
+    live_file = _write_descriptor(
+        tmp_path,
+        "busy.json",
+        uuid="33333333-0000-0000-0000-000000000003",
+        pid=live_pid,
+        port=54325,
+        track_name="Busy Vox",
+    )
+    # A directory named *.json must be safely ignored (no IsADirectoryError)
+    fake_dir = tmp_path / "weird.json"
+    fake_dir.mkdir()
+
+    assert discover_instances(tmp_path, prune_stale=True) == []
+    assert live_file.exists()
+    assert fake_dir.exists()
+
+    removed = prune_stale_descriptors(tmp_path)
+    assert removed == []
+    assert live_file.exists()
+    assert fake_dir.exists()
 
 
 def test_resolve_instance_by_track_and_uuid_prefix(
@@ -157,6 +256,10 @@ def test_resolve_instance_by_track_and_uuid_prefix(
 ) -> None:
     live_pid = os.getpid()
     monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.probe_port_status",
+        lambda port, timeout=0.15: "open",
+    )
 
     _write_descriptor(
         tmp_path,
@@ -187,6 +290,10 @@ def test_resolve_instance_by_track_and_uuid_prefix(
 
 def test_match_instances_to_rpp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.probe_port_status",
+        lambda port, timeout=0.15: "open",
+    )
     _write_descriptor(
         tmp_path,
         "a.json",

@@ -139,10 +139,11 @@ _EXPLICIT_SEMITONE_BADGES: dict[str, int] = {
     "M6": 9,
     "m7": 10,
     "M7": 11,
+    "P8": 12,
 }
 
 _NOTE_RE = re.compile(r"^([A-Ga-g])(##|bb|x|#|b)?(-?\d+)?$")
-_CHORD_RE = re.compile(r"^([A-Ga-g](?:##|bb|x|#|b)?)(.*?)(?:/([A-Ga-g](?:##|bb|x|#|b)?))?$")
+_CHORD_RE = re.compile(r"^([A-G](?:##|bb|x|#|b)?)(.*?)(?:/([A-G](?:##|bb|x|#|b)?))?$")
 
 
 @dataclass(frozen=True)
@@ -283,7 +284,28 @@ def parse_scale_from_state(key: str, scale: str) -> Scale:
     raise ValueError("Both key and scale are empty in instance state")
 
 
-def parse_chord(symbol: str) -> Chord:
+def _normalize_chord_quality(quality_raw: str) -> str:
+    """Normalize parenthesized alterations and multi-letter chord quality casing."""
+    q = quality_raw.strip()
+    if q in CHORD_QUALITIES:
+        return q
+    # Unwrap parenthesized inner tokens such as (b5), (#9), (add9), (maj7)
+    q = re.sub(r"\(([^)]+)\)", r"\1", q)
+    if q in CHORD_QUALITIES:
+        return q
+    # Normalize multi-letter words while preserving single-letter 'M' vs 'm'
+    q = re.sub(
+        r"(maj|min|dim|aug|sus|add|dom)",
+        lambda m: m.group(1).lower(),
+        q,
+        flags=re.IGNORECASE,
+    )
+    q = re.sub(r"^M(?=maj)", "m", q)
+    q = re.sub(r"B(?=\d)", "b", q)
+    return q
+
+
+def parse_chord(symbol: str, *, strict_markers: bool = False) -> Chord:
     """Parse a chord symbol (e.g. 'G', 'Em7', 'D/F#', 'Bm7b5', 'Asus4')."""
     text = symbol.strip()
     if not text:
@@ -295,10 +317,12 @@ def parse_chord(symbol: str) -> Chord:
 
     root_str, quality_raw, bass_str = match.groups()
     root_pc = parse_note_name(root_str)
-    quality = quality_raw.strip()
+    quality = _normalize_chord_quality(quality_raw)
 
     if quality not in CHORD_QUALITIES:
         raise ValueError(f"Unsupported chord quality {quality!r} in {symbol!r}")
+    if strict_markers and quality == "o":
+        raise ValueError(f"Ambiguous chord marker {symbol!r} in strict marker mode")
 
     intervals = CHORD_QUALITIES[quality]
     pcs_set: list[int] = []
@@ -323,10 +347,10 @@ def parse_chord(symbol: str) -> Chord:
     )
 
 
-def try_parse_chord(symbol: str) -> Chord | None:
+def try_parse_chord(symbol: str, *, strict_markers: bool = False) -> Chord | None:
     """Attempt to parse a chord symbol, returning None if invalid."""
     try:
-        return parse_chord(symbol)
+        return parse_chord(symbol, strict_markers=strict_markers)
     except ValueError:
         return None
 
@@ -339,34 +363,48 @@ def parse_interval(spec: str) -> IntervalSpec:
 
     cleaned = re.sub(r"\s+", " ", raw).strip()
 
-    # Check explicit badge intervals like M3, m3, P5, -m3, +M3
-    badge_match = re.match(r"^([+-])?(P1|m2|M2|m3|M3|P4|TT|A4|d5|P5|m6|M6|m7|M7)$", cleaned)
+    direction = 1
+    lowered_cleaned = cleaned.lower()
+    if lowered_cleaned.endswith(" below") or lowered_cleaned.endswith(" down"):
+        direction = -1
+        cleaned = re.sub(r"\s+(?:below|down)$", "", cleaned, flags=re.IGNORECASE).strip()
+    elif lowered_cleaned.endswith(" above") or lowered_cleaned.endswith(" up"):
+        direction = 1
+        cleaned = re.sub(r"\s+(?:above|up)$", "", cleaned, flags=re.IGNORECASE).strip()
+
+    # Check explicit badge intervals like M3, m3, P5, P8, -m3, +M3 (including 'M3 below')
+    badge_match = re.match(r"^([+-])?(P1|m2|M2|m3|M3|P4|TT|A4|d5|P5|m6|M6|m7|M7|P8)$", cleaned)
     if badge_match:
         sign_str, badge = badge_match.groups()
         sign = -1 if sign_str == "-" else 1
-        return IntervalSpec(steps=None, semitones=sign * _EXPLICIT_SEMITONE_BADGES[badge], raw=raw)
+        return IntervalSpec(
+            steps=None,
+            semitones=direction * sign * _EXPLICIT_SEMITONE_BADGES[badge],
+            raw=raw,
+        )
 
     lowered = cleaned.lower()
-
-    direction = 1
-    if lowered.endswith(" below") or lowered.endswith(" down"):
-        direction = -1
-        lowered = re.sub(r"\s+(below|down)$", "", lowered).strip()
-    elif lowered.endswith(" above") or lowered.endswith(" up"):
-        direction = 1
-        lowered = re.sub(r"\s+(above|up)$", "", lowered).strip()
-
+    has_explicit_sign = lowered.startswith("+") or lowered.startswith("-")
     if lowered.startswith("-"):
         direction = -1
         lowered = lowered[1:].strip()
     elif lowered.startswith("+"):
         lowered = lowered[1:].strip()
 
-    # Chromatic semitones: e.g. '4st', '3st', '4 semitones'
-    st_match = re.match(r"^(\d+)\s*(?:st|semi|semitones?)$", lowered)
+    # Chromatic semitones: e.g. '4st', '+1st', '-1st', '1 st', '4 semitones'
+    # Bare ordinal '1st'/'21st' without explicit sign or space before 'st' falls through to deg_match.
+    st_match = re.match(r"^(\d+)(\s*)(st|semi|semitones?)$", lowered)
     if st_match:
-        semitones = direction * int(st_match.group(1))
-        return IntervalSpec(steps=None, semitones=semitones, raw=raw)
+        num_val = int(st_match.group(1))
+        ws, unit = st_match.group(2), st_match.group(3)
+        is_ordinal_st = (
+            unit == "st"
+            and not ws
+            and not has_explicit_sign
+            and (num_val % 10 == 1 and num_val % 100 != 11)
+        )
+        if not is_ordinal_st:
+            return IntervalSpec(steps=None, semitones=direction * num_val, raw=raw)
 
     # Octave aliases
     if lowered in ("8ve", "8va", "8vb", "octave", "8th"):
@@ -478,6 +516,15 @@ def _pick_replaced_scale_pc(
     for neighbor in ((c_pc - 1) % 12, (c_pc + 1) % 12):
         if neighbor in pcs and neighbor not in chord_set:
             return neighbor
+
+    # Final fallback: nearest scale pitch class not in the chord by circular semitone distance,
+    # keeping a 7-note scale at 7 notes even for extended chords like Db13 / F#13.
+    candidates = [pc for pc in pcs if pc not in chord_set]
+    if candidates:
+        return min(
+            candidates,
+            key=lambda pc: (min((pc - c_pc) % 12, (c_pc - pc) % 12), pc),
+        )
     return None
 
 
@@ -521,7 +568,12 @@ def _step_from_pc(source_midi: int, steps: int, sorted_pcs: tuple[int, ...]) -> 
             first_oct = src_oct + 1
         target_idx = first_idx + (steps - 1)
         oct_delta, mod_idx = divmod(target_idx, n)
-        return (first_oct + oct_delta) * 12 + sorted_pcs[mod_idx]
+        target_midi = (first_oct + oct_delta) * 12 + sorted_pcs[mod_idx]
+        if abs(steps) == 2 and abs(target_midi - source_midi) < 3:
+            target_idx += 1
+            oct_delta, mod_idx = divmod(target_idx, n)
+            target_midi = (first_oct + oct_delta) * 12 + sorted_pcs[mod_idx]
+        return target_midi
 
     lower = [i for i, pc in enumerate(sorted_pcs) if pc < src_pc]
     if lower:
@@ -532,7 +584,12 @@ def _step_from_pc(source_midi: int, steps: int, sorted_pcs: tuple[int, ...]) -> 
         first_oct = src_oct - 1
     target_idx = first_idx + (steps + 1)
     oct_delta, mod_idx = divmod(target_idx, n)
-    return (first_oct + oct_delta) * 12 + sorted_pcs[mod_idx]
+    target_midi = (first_oct + oct_delta) * 12 + sorted_pcs[mod_idx]
+    if abs(steps) == 2 and abs(target_midi - source_midi) < 3:
+        target_idx -= 1
+        oct_delta, mod_idx = divmod(target_idx, n)
+        target_midi = (first_oct + oct_delta) * 12 + sorted_pcs[mod_idx]
+    return target_midi
 
 
 def compute_harmony_shift(
@@ -556,7 +613,14 @@ def compute_harmony_shift(
             reason=f"fixed {semitones:+d}st",
         )
 
-    assert iv_spec.steps is not None
+    assert iv_spec.steps != 0 or iv_spec.steps == 0
+    if iv_spec.steps != 0 and len(scale_obj.pitch_classes) != 7:
+        raise ValueError(
+            f"Diatonic interval {iv_spec.raw!r} requires a 7-note scale, got "
+            f"{len(scale_obj.pitch_classes)}-note scale {scale_obj.name!r}. Pass a 7-note --scale "
+            "(e.g. 'G major') or a fixed semitone interval (e.g. '+4st' or 'M3')."
+        )
+
     if chord_obj is not None:
         active_pcs = adapt_scale_to_chord(scale_obj, chord_obj)
         context_label = f"{scale_obj.name} ({chord_obj.symbol})"
