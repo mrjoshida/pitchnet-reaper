@@ -282,7 +282,7 @@ def test_parse_rpp_muted_events_x_chunks_loop_and_multitake() -> None:
       LOOP 1
       <SOURCE MIDI
         HASDATA 1 960 QN
-        E 0 90 40 80
+        E 0 90 40 64
         E 960 80 40 00
         E 960 b0 7b 00
       >
@@ -304,7 +304,7 @@ def test_parse_rpp_muted_events_x_chunks_loop_and_multitake() -> None:
       SOFFS 0.5
       <SOURCE MIDI
         HASDATA 1 960 QN
-        E 960 90 48 90
+        E 960 90 48 64
         E 960 80 48 00
       >
     >
@@ -341,7 +341,7 @@ def test_parse_rpp_muted_events_x_chunks_loop_and_multitake() -> None:
               LENGTH 2.0
               <SOURCE MIDI
                 HASDATA 1 960 QN
-                E 0 90 40 80
+                E 0 90 40 64
                 E 960 80 40 00
                 E 960 b0 7b 00
               >
@@ -492,3 +492,30 @@ def test_parse_rpp_non_finite_floats_and_empty_chords_scale(tmp_path: Path) -> N
     )
     with pytest.raises(RppParseError):
         load_chords_json(overflow_span)
+
+    # Negative delta_ticks and out-of-range MIDI bytes skipped cleanly
+    bad_midi_rpp = parse_rpp_text(
+        '<REAPER_PROJECT 0.1 "7.22"\n'
+        '  TEMPO 120 4 4\n'
+        '  <TRACK\n'
+        '    NAME "BadMidi"\n'
+        '    <ITEM\n'
+        '      POSITION 0.0\n'
+        '      LENGTH 2.0\n'
+        '      LOOP 0\n'
+        '      <SOURCE MIDI\n'
+        '        HASDATA 1 960 QN\n'
+        '        E -10 90 3C 64\n'
+        '        E 0 90 123 999\n'
+        '        E 0 90 3C 64\n'
+        '        E 480 80 3C 00\n'
+        '      >\n'
+        '    >\n'
+        '  >\n'
+        '>\n'
+    )
+    bad_track = bad_midi_rpp.find_track("BadMidi")
+    assert bad_track is not None
+    assert len(bad_track.midi_notes) == 1
+    assert bad_track.midi_notes[0].pitch == 60
+    assert bad_track.midi_notes[0].start_sec == pytest.approx(0.0)

@@ -1592,3 +1592,77 @@ def test_audit4_parent_symlink_stub_probe_and_direct_helper_guards(
         == "unknown"
     )
     assert is_playback_only_ara_stub("ara_playback_stub", "yes", (), False, False) is False
+
+
+def test_audit5_windows_pid_check_and_vanishing_scandir_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for Windows is_pid_alive (no os.kill(0)) and vanishing entries in _iter_json_entry_names."""
+    import ctypes
+    from pitchnet_reaper.discovery import _iter_json_entry_names
+
+    closed: list[int] = []
+    last_err = {"val": 0}
+
+    class FakeKernel32:
+        def __init__(self, exit_code: int, handle: int = 42, err: int = 0) -> None:
+            self._exit_code = exit_code
+            self._handle = handle
+            self._err = err
+
+        def OpenProcess(self, access: int, inherit: int, pid: int) -> int:
+            last_err["val"] = self._err
+            return self._handle
+
+        def GetExitCodeProcess(self, handle: int, out_ptr: object) -> int:
+            last_err["val"] = self._err
+            out_ptr._obj.value = self._exit_code  # type: ignore[attr-defined]
+            return 1
+
+        def CloseHandle(self, handle: int) -> int:
+            closed.append(handle)
+            return 1
+
+    monkeypatch.setattr("pitchnet_reaper.discovery.os.name", "nt")
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.os.kill",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("os.kill must not run on Windows")),
+    )
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: last_err["val"], raising=False)
+    monkeypatch.setattr("pitchnet_reaper.discovery._get_win32_kernel32", lambda: FakeKernel32(259))
+    assert is_pid_alive(1234) is True
+    assert closed == [42]
+
+    monkeypatch.setattr("pitchnet_reaper.discovery._get_win32_kernel32", lambda: FakeKernel32(0))
+    assert is_pid_alive(1234) is False
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery._get_win32_kernel32",
+        lambda: FakeKernel32(0, handle=0, err=5),  # ERROR_ACCESS_DENIED
+    )
+    assert is_pid_alive(1234) is True
+
+    monkeypatch.undo()
+
+    # Vanishing entry during os.scandir() is skipped cleanly instead of raising
+    class FakeEntry:
+        def __init__(self, name: str, vanish: bool) -> None:
+            self.name = name
+            self._vanish = vanish
+
+        def is_symlink(self) -> bool:
+            if self._vanish:
+                raise FileNotFoundError(self.name)
+            return False
+
+        def is_file(self, *, follow_symlinks: bool = False) -> bool:
+            return True
+
+    class FakeScan:
+        def __enter__(self) -> list[FakeEntry]:
+            return [FakeEntry("gone.json", True), FakeEntry("keep.json", False)]
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    monkeypatch.setattr("pitchnet_reaper.discovery.os.scandir", lambda target: FakeScan())
+    assert _iter_json_entry_names(None, tmp_path) == ["keep.json"]

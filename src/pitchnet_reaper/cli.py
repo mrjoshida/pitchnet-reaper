@@ -619,12 +619,18 @@ def harmonize_cmd(
             harmony = compute_harmony_shift(src_midi, iv_spec, scale_obj, chord=active_chord)
 
             dst_exact = float(dst_midi) + dst_cents / 100.0
-            target_exact = float(harmony.target_midi) + (
+            raw_target_exact = float(harmony.target_midi) + (
                 src_cents / 100.0 if preserve_src_cents else 0.0
             )
+            target_exact = max(24.0, min(96.0, raw_target_exact))
+            target_midi = max(24, min(96, harmony.target_midi))
             delta = round(target_exact - dst_exact, 4)
             if not math.isfinite(delta):
                 raise ValueError(f"Computed non-finite pitch delta for note {note_id}")
+            if abs(delta) > 120.0:
+                raise ValueError(
+                    f"Computed pitch delta {delta} semitones exceeds allowed [-120, 120] range for note {note_id}"
+                )
 
             if abs(delta) > 1e-4:
                 grouped_ids[delta].append(note_id)
@@ -640,8 +646,8 @@ def harmonize_cmd(
                     "dst_midi": dst_midi,
                     "dst_note": midi_to_note_name(dst_midi),
                     "dst_cents": dst_cents,
-                    "target_midi": harmony.target_midi,
-                    "target_note": midi_to_note_name(harmony.target_midi),
+                    "target_midi": target_midi,
+                    "target_note": midi_to_note_name(target_midi),
                     "target_exact": target_exact,
                     "delta_semitones": delta,
                     "badge": harmony.badge,

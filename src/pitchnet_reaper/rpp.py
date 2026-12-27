@@ -469,7 +469,9 @@ def parse_rpp_text(content: str) -> RppProject:
                 and len(tokens) >= 2
             ):
                 try:
-                    current_item.takes[current_item.current_take_idx].cum_ticks += int(tokens[1])
+                    delta_x = int(tokens[1])
+                    if delta_x >= 0:
+                        current_item.takes[current_item.current_take_idx].cum_ticks += delta_x
                 except ValueError:
                     pass
             chunk_stack.append(tag)
@@ -634,6 +636,8 @@ def parse_rpp_text(content: str) -> RppProject:
                     delta_ticks = int(tokens[1])
                 except ValueError:
                     continue
+                if delta_ticks < 0:
+                    continue
                 take.cum_ticks += delta_ticks
             elif key in ("E", "e") and len(tokens) >= 4:
                 try:
@@ -642,6 +646,13 @@ def parse_rpp_text(content: str) -> RppProject:
                     data1 = int(tokens[3], 16)
                     data2 = int(tokens[4], 16) if len(tokens) >= 5 else 0
                 except ValueError:
+                    continue
+                if (
+                    delta_ticks < 0
+                    or not (0 <= status <= 0xFF)
+                    or not (0 <= data1 <= 127)
+                    or not (0 <= data2 <= 127)
+                ):
                     continue
 
                 take.cum_ticks += delta_ticks

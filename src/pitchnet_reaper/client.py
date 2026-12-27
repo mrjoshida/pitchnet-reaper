@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from typing import Any
 
 import httpx
@@ -52,13 +53,17 @@ class PitchNetClient:
         timeout: float = 10.0,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
+        if not math.isfinite(timeout) or timeout <= 0.0:
+            raise ValueError(f"timeout must be a positive finite number, got {timeout!r}")
         self.base_url = base_url.rstrip("/")
+        self._timeout = float(timeout)
         try:
             self._client = httpx.Client(
                 base_url=self.base_url,
-                timeout=timeout,
+                timeout=self._timeout,
                 transport=transport,
                 trust_env=False,
+                follow_redirects=False,
                 headers={"Accept-Encoding": "identity"},
             )
         except httpx.InvalidURL as exc:
@@ -88,6 +93,7 @@ class PitchNetClient:
                 ) from exc
             headers = {"Content-Type": "application/json"}
 
+        deadline = time.monotonic() + self._timeout
         try:
             with self._client.stream(
                 method,
@@ -106,6 +112,10 @@ class PitchNetClient:
                     err_chunks: list[bytes] = []
                     err_len = 0
                     for chunk in response.iter_bytes():
+                        if time.monotonic() > deadline:
+                            raise BridgeConnectionError(
+                                f"PitchNet bridge {method} {path} exceeded total timeout of {self._timeout}s"
+                            )
                         if not chunk:
                             continue
                         remaining = MAX_ERROR_DETAIL_BYTES - err_len
@@ -124,6 +134,10 @@ class PitchNetClient:
                 chunks: list[bytes] = []
                 total_bytes = 0
                 for chunk in response.iter_bytes():
+                    if time.monotonic() > deadline:
+                        raise BridgeConnectionError(
+                            f"PitchNet bridge {method} {path} exceeded total timeout of {self._timeout}s"
+                        )
                     if not chunk:
                         continue
                     total_bytes += len(chunk)

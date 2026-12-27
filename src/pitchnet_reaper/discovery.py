@@ -111,10 +111,47 @@ def get_instances_dir(instances_dir: Path | str | None = None) -> Path:
     return DEFAULT_INSTANCES_DIR
 
 
+_WIN32_KERNEL32: Any = None
+
+
+def _get_win32_kernel32() -> Any:
+    """Return a cached WinDLL('kernel32', use_last_error=True) handle with 64-bit-safe signatures."""
+    global _WIN32_KERNEL32
+    if _WIN32_KERNEL32 is None:
+        import ctypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        k32.GetExitCodeProcess.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.restype = ctypes.c_int
+        _WIN32_KERNEL32 = k32
+    return _WIN32_KERNEL32
+
+
 def is_pid_alive(pid: int) -> bool:
-    """Check whether a process ID is alive using os.kill(pid, 0)."""
+    """Check whether a process ID is alive without sending signals on Windows."""
     if not _is_int(pid) or pid <= 0 or pid > _MAX_INT32_PID:
         return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        kernel32 = _get_win32_kernel32()
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
+        if not handle:
+            return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_uint32(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return ctypes.get_last_error() == ERROR_ACCESS_DENIED
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -129,6 +166,8 @@ def is_pid_alive(pid: int) -> bool:
 def _supports_dir_fd() -> bool:
     return (
         os.name == "posix"
+        and hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
         and os.open in os.supports_dir_fd
         and os.lstat in os.supports_dir_fd
         and os.unlink in os.supports_dir_fd
@@ -519,19 +558,25 @@ def _deduplicate_by_uuid(entries: list[InstanceDescriptor]) -> list[InstanceDesc
 
 def _iter_json_entry_names(dir_fd: int | None, dir_path: Path) -> list[str]:
     target: int | Path = dir_fd if dir_fd is not None else dir_path
+    names: list[str] = []
     with os.scandir(target) as entries:
-        return sorted(
-            entry.name
-            for entry in entries
-            if entry.name.endswith(".json")
-            and not entry.is_symlink()
-            and entry.is_file(follow_symlinks=False)
-        )
+        for entry in entries:
+            if not entry.name.endswith(".json"):
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            names.append(entry.name)
+    return sorted(names)
 
 
 def _open_scan_context(dir_path: Path) -> tuple[bool, int | None]:
     """Return (ok, dir_fd). On POSIX, fail closed if safe dir_fd open fails."""
-    if _supports_dir_fd():
+    if os.name == "posix":
+        if not _supports_dir_fd():
+            return (False, None)
         dir_fd = _open_safe_instances_dir_fd(dir_path)
         return (dir_fd is not None, dir_fd)
     if not dir_path.is_dir() or dir_path.is_symlink():

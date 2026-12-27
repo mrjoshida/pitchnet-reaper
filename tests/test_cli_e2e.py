@@ -1740,3 +1740,116 @@ def test_audit4_inspect_state_validation_empty_notes_whitespace_dir_and_tighten_
     )
     assert bad_scale_res.exit_code == 1
     assert json.loads(bad_scale_res.stderr)["ok"] is False
+
+
+def test_audit5_client_deadline_and_harmonize_midi_clamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for total wall-clock timeout in PitchNetClient and harmonize [24, 96] clamp / delta > 120 guard."""
+    import time as time_mod
+    from pitchnet_reaper.client import BridgeConnectionError
+
+    with pytest.raises(ValueError, match="positive finite"):
+        PitchNetClient("http://127.0.0.1:1", timeout=0.0)
+
+    class SlowStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"{"
+            time_mod.sleep(0.08)
+            yield b"}"
+
+    slow_t = httpx.MockTransport(
+        lambda req: httpx.Response(200, stream=SlowStream())
+    )
+    with PitchNetClient("http://127.0.0.1:1", timeout=0.03, transport=slow_t) as client:
+        with pytest.raises(BridgeConnectionError, match="total timeout"):
+            client.get_state()
+
+    instances_dir = tmp_path / "instances"
+    instances_dir.mkdir(0o700)
+    (instances_dir / "lead.json").write_text(
+        json.dumps(
+            {
+                "uuid": "audit5-cli-0000-0000-000000000001",
+                "pid": os.getpid(),
+                "port": 56501,
+                "track_name": "Lead Vox",
+                "format": "VST3",
+                "sample_rate": 48000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PITCHNET_IPC_DIR", str(instances_dir))
+    monkeypatch.setattr("pitchnet_reaper.discovery.is_pid_alive", lambda pid: True)
+    monkeypatch.setattr(
+        "pitchnet_reaper.discovery.probe_port_status", lambda port, timeout=0.15: "open"
+    )
+    high_note_t = httpx.MockTransport(
+        lambda req: (
+            httpx.Response(200, json={"track_name": "Lead Vox", "key": "C", "scale": "major"})
+            if req.url.path == "/state"
+            else httpx.Response(200, json=[_make_note(1, 0.0, 0.5, 93)])
+        )
+    )
+    monkeypatch.setattr(
+        "pitchnet_reaper.cli.PitchNetClient",
+        lambda base_url, timeout=10.0: PitchNetClient(
+            base_url, timeout=timeout, transport=high_note_t
+        ),
+    )
+    runner = CliRunner()
+    clamp_res = runner.invoke(
+        main,
+        [
+            "harmonize",
+            "--src",
+            "Lead Vox",
+            "--dst",
+            "Lead Vox",
+            "--interval",
+            "8ve",
+            "--scale",
+            "C major",
+            "--dry-run",
+            "--json",
+        ],
+    )
+    assert clamp_res.exit_code == 0, clamp_res.output
+    planned = json.loads(clamp_res.output)["notes"]
+    assert planned[0]["target_midi"] == 96
+    assert planned[0]["target_note"] == "C7"
+    assert planned[0]["target_exact"] == pytest.approx(96.0)
+
+    # Abs delta > 120 fails before --dry-run output
+    over_note_t = httpx.MockTransport(
+        lambda req: (
+            httpx.Response(200, json={"track_name": "Lead Vox", "key": "C", "scale": "major"})
+            if req.url.path == "/state"
+            else httpx.Response(200, json=[_make_note(1, 0.0, 0.5, 250)])
+        )
+    )
+    monkeypatch.setattr(
+        "pitchnet_reaper.cli.PitchNetClient",
+        lambda base_url, timeout=10.0: PitchNetClient(
+            base_url, timeout=timeout, transport=over_note_t
+        ),
+    )
+    over_res = runner.invoke(
+        main,
+        [
+            "harmonize",
+            "--src",
+            "Lead Vox",
+            "--dst",
+            "Lead Vox",
+            "--interval",
+            "+150st",
+            "--scale",
+            "C major",
+            "--dry-run",
+            "--json",
+        ],
+    )
+    assert over_res.exit_code == 1
+    assert "[-120, 120]" in json.loads(over_res.stderr)["error"]
